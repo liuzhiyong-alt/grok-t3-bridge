@@ -1,0 +1,8 @@
+[tools]
+go = "1.26.10"
+
+[tasks.test]
+run = "go test ./..."
+
+[tasks.build]
+run = "go build -o dist/grok-t3-bridge ."
