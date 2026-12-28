@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- 只为方形原稿添加 macOS 图标的透明留白和连续圆角。 -->
+  <defs>
+    <clipPath id="tile">
+      <path d="M372 100H652C850 100 924 174 924 372V652C924 850 850 924 652 924H372C174 924 100 850 100 652V372C100 174 174 100 372 100Z"/>
+    </clipPath>
+  </defs>
+  <image xlink:href="AppIcon.png" x="100" y="100" width="824" height="824" clip-path="url(#tile)"/>
+</svg>

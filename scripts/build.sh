@@ -21,6 +21,7 @@ bundle() {
 <key>CFBundleDisplayName</key><string>Grok T3 Bridge</string>
 <key>CFBundleIdentifier</key><string>$2</string>
 <key>CFBundleExecutable</key><string>$3</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>$display</string>
 <key>CFBundleShortVersionString</key><string>$display</string>
@@ -29,6 +30,7 @@ bundle() {
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
+ cp macos/AppIcon.icns "$1/Contents/Resources/AppIcon.icns"
 }
 bundle "$root" app.grokt3.bridge 'Grok T3 Bridge'
 bundle "$helper" app.grokt3.bridge.helper BridgeHelper
