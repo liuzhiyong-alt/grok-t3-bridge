@@ -1,0 +1,184 @@
+// Package desktop 承载原生菜单栏和内嵌管理窗口，不监听本机 HTTP 端口。
+package desktop
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/gateway"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/tasks"
+	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type host struct {
+	ctx                      context.Context
+	engine                   *tasks.Engine
+	app                      *application.App
+	window                   *application.WebviewWindow
+	dir                      string
+	mu                       sync.Mutex
+	routeCode, login, notice string
+	route                    delivery.Route
+	pending, closing         atomic.Bool
+}
+
+// Report 应用未能启动时通过系统对话框给出诊断。
+func Report(s string) {
+	exec.Command("/usr/bin/osascript", "-e", "on run argv", "-e", `display alert "Grok T3 Bridge" message (item 1 of argv)`, "-e", "end run", s).Run()
+}
+
+// Run 由 Helper 主线程运行，后台登录时默认不弹出窗口。
+func Run(ctx context.Context, e *tasks.Engine) error {
+	exe, _ := os.Executable()
+	h := &host{ctx: ctx, engine: e, dir: filepath.Clean(filepath.Join(filepath.Dir(exe), "../../../../.."))}
+	h.login = h.system("status")
+	h.app = application.New(application.Options{Name: "Grok T3 Bridge", Mac: application.MacOptions{ActivationPolicy: application.ActivationPolicyAccessory}, Assets: application.AssetOptions{Handler: h}})
+	h.window = h.app.Window.NewWithOptions(application.WebviewWindowOptions{Name: "main", Title: "Grok T3 Bridge", Width: 1000, Height: 700, MinWidth: 780, MinHeight: 580, Hidden: true, URL: "/"})
+	h.window.RegisterHook(events.Common.WindowClosing, func(ev *application.WindowEvent) {
+		ev.Cancel()
+		application.InvokeAsync(func() {
+			if h.window.IsFullscreen() {
+				h.closing.Store(true)
+				h.window.UnFullscreen()
+			} else {
+				h.window.Hide()
+			}
+		})
+	})
+	h.window.OnWindowEvent(events.Mac.WindowDidExitFullScreen, func(*application.WindowEvent) {
+		if h.closing.Swap(false) {
+			h.window.Hide()
+		}
+	})
+	h.app.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(*application.ApplicationEvent) { h.show() })
+	h.tray()
+	h.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
+		if slices.Contains(os.Args, "--show") || filepath.Base(exe) != "BridgeHelper" {
+			h.show()
+		}
+	})
+	if err := gateway.Serve(ctx, h.call); err != nil {
+		return err
+	}
+	return h.app.Run()
+}
+
+// show 显示已有窗口，不再启动新进程。
+func (h *host) show() {
+	application.InvokeAsync(func() { h.closing.Store(false); h.window.Show().Focus() })
+}
+
+// call 将本机请求分配给受限工具，控制动作只有唤起。
+func (h *host) call(c gateway.Call) gateway.Reply {
+	if c.Name == "show" {
+		h.show()
+		return gateway.Reply{Value: true}
+	}
+	var input tasks.Input
+	if gateway.Decode(c.Arguments, &input) != nil {
+		return gateway.Reply{Error: "INVALID_ARGUMENTS"}
+	}
+	out, err := h.engine.Call(c.Name, input)
+	if err != nil {
+		return gateway.Reply{Error: err.Error()}
+	}
+	return gateway.Reply{Value: out}
+}
+
+// system 委托外层启动器管理登录项。
+func (h *host) system(action string) string {
+	data, err := exec.Command(filepath.Join(h.dir, "MacOS/Grok T3 Bridge"), action).Output()
+	if err != nil {
+		return "unavailable"
+	}
+	return string(bytes.TrimSpace(data))
+}
+
+// icon 绘制适配深浅色的桥形模板图标。
+func icon(alert bool) []byte {
+	im := image.NewAlpha(image.Rect(0, 0, 44, 44))
+	for x := 3; x < 41; x++ {
+		for y := 4; y < 40; y++ {
+			d := (x-22)*(x-22) + (y-32)*(y-32)
+			if y >= 29 && y <= 32 || y <= 31 && d >= 220 && d <= 324 || y >= 18 && y < 37 && (x >= 9 && x <= 12 || x >= 31 && x <= 34) || alert && x >= 20 && x <= 23 && (y < 10 || y > 18 && y < 26) {
+				im.SetAlpha(x, y, color.Alpha{A: 255})
+			}
+		}
+	}
+	var b bytes.Buffer
+	png.Encode(&b, im)
+	return b.Bytes()
+}
+
+// tray 通过低频状态快照刷新，点击图标直接展开菜单。
+func (h *host) tray() {
+	m := h.app.NewMenu()
+	status := m.Add("正在连接 T3…").SetEnabled(false)
+	counts := m.Add("等待任务").SetEnabled(false)
+	m.AddSeparator()
+	m.Add("打开任务中心…").OnClick(func(*application.Context) { h.show() })
+	pause := m.Add("暂停新派单").OnClick(func(*application.Context) {
+		h.engine.Configure(func(c *tasks.Config) error { c.Pause = !c.Pause; return nil })
+	})
+	m.Add("复制连接器路径").OnClick(func(*application.Context) { h.app.Clipboard.SetText(filepath.Join(h.dir, "MacOS/grok-t3-mcp")) })
+	m.AddSeparator()
+	m.Add("退出 Grok T3 Bridge").OnClick(func(*application.Context) { h.app.Quit() })
+	tray := h.app.SystemTray.New()
+	tray.SetTemplateIcon(icon(false))
+	tray.SetMenu(m)
+	tray.SetTooltip("Grok T3 Bridge")
+	h.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
+		go func() {
+			tick := time.NewTicker(3 * time.Second)
+			defer tick.Stop()
+			last := ""
+			for {
+				select {
+				case <-h.ctx.Done():
+					return
+				case <-tick.C:
+					s, err := h.engine.Status()
+					if err != nil {
+						continue
+					}
+					pending, running := 0, 0
+					for _, j := range s.Jobs {
+						switch j.State {
+						case "waiting", "review", "uncertain":
+							pending++
+						case "running", "queued", "dispatching":
+							running++
+						}
+					}
+					label := fmt.Sprintf("T3 事件流  %d / 3", s.Streams)
+					total := fmt.Sprintf("待处理 %d    执行中 %d", pending, running)
+					action := "暂停新派单"
+					if s.Config.Pause {
+						action = "恢复新派单"
+					}
+					if next := label + total + action; next != last {
+						last = next
+						application.InvokeAsync(func() {
+							status.SetLabel(label)
+							counts.SetLabel(total)
+							pause.SetLabel(action)
+							tray.SetTemplateIcon(icon(pending > 0 || s.Streams != 3))
+						})
+					}
+				}
+			}
+		}()
+	})
+}

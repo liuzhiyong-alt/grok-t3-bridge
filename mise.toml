@@ -5,4 +5,7 @@ go = "1.26.10"
 run = "go test ./..."
 
 [tasks.build]
-run = "go build -o dist/grok-t3-bridge ."
+run = "./scripts/build.sh"
+
+[tasks.dmg]
+run = "./scripts/build.sh dmg"

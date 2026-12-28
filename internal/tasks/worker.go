@@ -1,0 +1,318 @@
+package tasks
+
+import (
+	"context"
+	"errors"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/store"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
+	"slices"
+	"strings"
+	"time"
+)
+
+// signal 合并唤醒请求，真实工作由持久状态决定。
+func (e *Engine) signal() {
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Connect 切换授权时取消旧流。旧连接不能更新新连接的就绪状态。
+func (e *Engine) Connect(ctx context.Context, a t3.Auth) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cancel != nil {
+		e.cancel()
+	}
+	e.client = nil
+	e.models = nil
+	e.streams = map[string]bool{}
+	e.issue = "等待授权"
+	if a.Token == "" {
+		return
+	}
+	c := t3.New(a)
+	e.client = c
+	e.issue = "连接中"
+	ctx, e.cancel = context.WithCancel(ctx)
+	e.wg.Go(func() {
+		for ctx.Err() == nil {
+			probe, stop := context.WithTimeout(ctx, 25*time.Second)
+			models, err := c.Probe(probe)
+			stop()
+			e.mu.Lock()
+			if e.client != c {
+				e.mu.Unlock()
+				return
+			}
+			if err == nil {
+				e.models = models
+				e.issue = ""
+				e.mu.Unlock()
+				break
+			}
+			e.issue = err.Error()
+			e.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(15 * time.Second):
+			}
+		}
+		for _, name := range t3.Events {
+			e.wg.Go(func() { e.watch(ctx, c, name) })
+		}
+	})
+}
+
+// watch 每个连接与事件名单独维护游标。重连和截断强制核对所有在途轮次。
+func (e *Engine) watch(ctx context.Context, c *t3.Client, name string) {
+	key := c.ID + "|" + name
+	for ctx.Err() == nil {
+		var cursor string
+		err := e.DB.Update(func(t *store.Tx) error { t.Get("cursors", key, &cursor); return nil })
+		if err == nil {
+			err = c.Stream(ctx, name, cursor, func(kind string, event t3.Event) error {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if err := e.record(key, kind, event); err != nil {
+					return err
+				}
+				if kind == "active" {
+					e.mu.Lock()
+					if e.client == c {
+						e.streams[name] = true
+						if len(e.streams) == 3 {
+							e.issue = ""
+						}
+					}
+					e.mu.Unlock()
+				}
+				if kind != "heartbeat" {
+					e.signal()
+				}
+				return nil
+			})
+		}
+		e.mu.Lock()
+		if e.client == c {
+			delete(e.streams, name)
+			if err != nil {
+				e.issue = err.Error()
+			}
+		}
+		e.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(4 * time.Second):
+		}
+	}
+}
+
+// record 原子更新游标和下一次核实时间。非登记事件只推进游标，不保存内容。
+func (e *Engine) record(key, kind string, event t3.Event) error {
+	return e.DB.Update(func(t *store.Tx) error {
+		if event.Cursor != "" {
+			t.Put("cursors", key, event.Cursor)
+		}
+		if kind == "heartbeat" {
+			return nil
+		}
+		for _, j := range store.All[Job](t, "operations") {
+			if j.State != "running" && j.State != "waiting" {
+				continue
+			}
+			if kind == "event" && !event.Truncated {
+				if event.Data.ThreadID != j.Binding.ThreadID || event.Data.RunID != "" && event.Data.RunID != j.Binding.RunID {
+					continue
+				}
+				var old int64
+				if t.Get("inbox", event.EventID, &old) {
+					continue
+				}
+				t.Put("inbox", event.EventID, time.Now().Unix())
+				if event.Name == "thread.input_resolved" {
+					withdraw(t, j)
+				}
+			}
+			j.Next = 0
+			t.Put("operations", j.Key, j)
+		}
+		return nil
+	})
+}
+
+// Start 每个操作只允许一个执行者，通知与核对互不阻塞。
+func (e *Engine) Start(ctx context.Context) {
+	e.wg.Go(func() { e.deliver(ctx) })
+	e.wg.Go(func() {
+		busy := map[string]bool{}
+		done := make(chan string, 4)
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case id := <-done:
+				delete(busy, id)
+			case <-e.wake:
+			case <-tick.C:
+			}
+			c, models, ready := e.clientState()
+			if c == nil || len(models) == 0 {
+				continue
+			}
+			for len(busy) < 2 {
+				j, ok := e.claim(busy, ready, models)
+				if !ok {
+					break
+				}
+				busy[j.Key] = true
+				e.wg.Go(func() { e.work(ctx, c, j); done <- j.Key })
+			}
+		}
+	})
+}
+
+// Wait 等待在途本地事务收尾，调用前先取消宿主上下文。
+func (e *Engine) Wait() { e.wg.Wait() }
+
+// claim 首先恢复已有操作，最多同时运行两条主会话。
+func (e *Engine) claim(busy map[string]bool, ready bool, models []t3.Model) (Job, bool) {
+	var next Job
+	err := e.DB.Update(func(t *store.Tx) error {
+		c := config(t)
+		jobs := store.All[Job](t, "operations")
+		active := 0
+		now := time.Now().Unix()
+		for _, j := range jobs {
+			switch j.State {
+			case "dispatching", "running", "waiting", "uncertain":
+				active++
+			default:
+				continue
+			}
+			if !busy[j.Key] && j.Next <= now && j.State != "dispatching" {
+				next = j
+				return nil
+			}
+		}
+		if !ready || !c.Enabled || c.Pause || active >= 2 {
+			return nil
+		}
+		for _, j := range jobs {
+			if j.State != "queued" || busy[j.Key] {
+				continue
+			}
+			if !slices.Contains(models, j.Model) || j.Project != "" && c.Project != j.Project {
+				continue
+			}
+			j.State = "dispatching"
+			j.Updated = now
+			t.Put("operations", j.Key, j)
+			next = j
+			break
+		}
+		return nil
+	})
+	return next, err == nil && next.Key != ""
+}
+
+type backend interface {
+	Dispatch(context.Context, t3.Request) (t3.Binding, error)
+	Recover(context.Context, string) (t3.Binding, error)
+	Resolve(context.Context, t3.Binding) (t3.Result, error)
+}
+
+// work 所有网络操作均在数据库事务外，提交失败后只读核对。
+func (e *Engine) work(ctx context.Context, c backend, j Job) {
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	var err error
+	var r t3.Result
+	var binding t3.Binding
+	dispatch := j.State == "dispatching" || j.State == "uncertain"
+	switch j.State {
+	case "dispatching":
+		binding, err = c.Dispatch(ctx, t3.Request{Key: j.Key, Title: j.Title, Message: j.Message, Model: j.Model, Previous: j.Previous, Project: j.Project, Base: j.Base, Remote: j.Remote, Branch: "bridge/" + strings.ToLower(j.Ref)})
+	case "uncertain":
+		if j.Revision > 1 {
+			err = t3.ErrTaken
+		} else {
+			binding, err = c.Recover(ctx, j.Key)
+		}
+	default:
+		r, err = c.Resolve(ctx, j.Binding)
+	}
+	now := time.Now().Unix()
+	failure := e.DB.Update(func(t *store.Tx) error {
+		var live Job
+		if !t.Get("operations", j.Key, &live) || live.State != j.State {
+			return nil
+		}
+		j.Updated = now
+		j.Error = ""
+		switch {
+		case err != nil:
+			j.Checks++
+			j.Error = err.Error()
+			j.Next = now + min(60, int64(j.Checks)*4)
+			if dispatch {
+				j.State = "uncertain"
+			}
+			if errors.Is(err, t3.ErrTaken) || j.Checks >= 6 && dispatch || j.Checks >= 30 {
+				j.State = "review"
+				withdraw(t, j)
+			}
+		case dispatch:
+			j.Binding = binding
+			j.State = "running"
+			j.Checks = 0
+			j.Next = 0
+		default:
+			j.Checks = 0
+			j.Next = now + 60
+			if live.Next == 0 && j.Next != live.Next {
+				j.Next = now + 15
+			}
+			apply(t, &j, r, now)
+		}
+		t.Put("operations", j.Key, j)
+		return nil
+	})
+	if failure != nil {
+		e.mu.Lock()
+		e.issue = "无法保存任务，请检查磁盘并重启"
+		e.mu.Unlock()
+	}
+}
+
+// apply 在保存结果的同一事务生成唯一通知。输入请求必须持续存在十秒。
+func apply(t *store.Tx, j *Job, r t3.Result, now int64) {
+	j.State = r.State
+	if r.State == "waiting" {
+		if j.Waiting == 0 {
+			j.Waiting = now
+		}
+		j.Next = now + 5
+		if now-j.Waiting >= 10 {
+			enqueue(t, *j)
+		}
+		return
+	}
+	withdraw(t, *j)
+	j.Waiting = 0
+	if r.State == "running" {
+		return
+	}
+	j.ResultRun = r.ResultRun
+	if j.Allowed && config(t).Summary {
+		j.Summary = delivery.Summary(r.Text)
+	}
+	enqueue(t, *j)
+}

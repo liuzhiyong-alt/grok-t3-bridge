@@ -1,36 +1,38 @@
 # Grok T3 Bridge
 
-让个人 Grok Bot 异步派发 T3 Code 任务，在需要输入或执行结束时收到通知，并能回到原 T3 会话继续工作。
+在个人 Grok Bot 私聊中同时派发多件事。Bridge 在 Mac 菜单栏运行，按会话和轮次追踪 T3 Code，完成后由专用 Webhook 例程发回状态或短摘要。追问沿用原 T3 会话。
 
-**当前阶段为工程初始化。** 入口程序只输出初始化状态后退出，不启动服务、不读取凭据，也不连接外部系统。
+**当前版本为 macOS 个人测试版**，已在 Apple Silicon 上完成两项 Scratch 乱序回调和原会话追问。只面向单个可信个人账号。Grok 连接器可能在账号内共享，无法证明具体调用者身份。请保留每次调用确认。受监督执行仍能访问用户环境，Scratch 不提供系统级隔离。
 
-[完整技术方案](docs/TECH-DESIGN.md) 包含通信协议、任务归属、断线恢复和验收清单。下一步按第 9 节验证两条并行任务的回调与原会话追问。
+## 安装和连接
 
-## 本地使用
+1. 打开本机生成的 DMG，把应用拖入「应用程序」或个人应用程序目录，再双击。个人构建为临时签名，未通过 Apple 公证。不要关闭系统安全保护。
+2. 启动 T3 Code，在「连接与设置」选择「连接 T3」。在 T3 登录页选择 **Supervised** 并使用本机的配对码。返回应用选择模型。
+3. 在 Grok Bot 桌面应用添加自定义连接器，名称建议用 GrokT3Bridge，选择「命令 → 这台电脑」。从设置复制完整可执行路径，参数留空。按需将 [Skill](bot/skill.md) 加给个人 Bot。让 Bot 调用 `bridge_ping`，对照私聊和本机显示的随机码，确认一致后点击确认。
+4. 让个人 Bot 按[例程指令](bot/routine.md)创建仅 Webhook 触发的专用例程。打开例程详情，用复制按钮将地址、密钥分别粘贴到 Bridge 原生安全框，输入私聊里收到的校验码。没有例程可明确选用仅查询模式。
+5. 点击「启用派单」。默认只发任务状态，个人非敏感内容可开启简短结论。例程每次执行会消耗 Grok 用量。Webhook 已受理仅表示请求获得响应，实际送达需在 Grok 查证。
 
-项目用 mise 管理 Go 1.26.10。在首次检出后检查 `mise.toml`，按需执行 `mise trust` 和 `mise install`。
+举例说「交给 T3 做两件独立的 Scratch 任务，分别用一句话描写松林和海湾。只写作，不用工具。先给我回执」。随后可以换话题，完成后再说「海湾那件改写成诗，在原会话继续」。
+
+## 从源码构建
+
+需要 Apple Silicon Mac、macOS 13+、Xcode 命令行工具和 mise 管理的 Go 1.26.10。项目使用 Wails v3 和 SQLite，前端随二进制内嵌。检查 mise.toml 后按需执行 mise trust 和 mise install。
 
 ```sh
-make build
-make run
 make test
+make race
 make vet
+make build
+make dmg
 ```
 
-构建产物位于 `dist/grok-t3-bridge`。已配置相同 Go 版本的环境也可直接执行 `go build ./...` 和 `go test ./...`。当前没有业务测试用例。
+构建目录为 dist，安装包名称为 Grok T3 Bridge.dmg。可通过 SIGN_IDENTITY 指定现有的签名身份。签名后仍需另行公证才能对外分发。升级前请停止派单并退出旧应用，再在同一位置替换。临时签名变化时钥匙串可能要求重新授权。
 
-## 目录约定
+## 数据与停用
 
-| 路径 | 职责 |
-| --- | --- |
-| `main.go` | 程序入口 |
-| `internal/gateway` | 面向 Grok Bot 的 MCP 接口 |
-| `internal/t3` | T3 客户端与原生事件订阅 |
-| `internal/tasks` | 任务、会话、执行轮次和人工接管 |
-| `internal/store` | 本地持久化与恢复 |
-| `internal/delivery` | Webhook 通知、重试和确认 |
-| `bot/` | 供 Grok Bot 使用的 Skill 和 Routine 指令 |
-| `scripts/` | 构建与验证脚本 |
-| `docs/` | 技术设计与验收说明 |
+- 凭据和加密密钥保存在当前用户钥匙串。SQLite 和 Unix socket 位于当前用户的 Library/Application Support/Grok T3 Bridge。不要把运行目录复制进仓库。
+- 后台不对公网暴露端口。授权回调仅临时监听回环地址。新派单依赖 Grok 桌面端，Mac 休眠或退出期间不能保证实时通知。
+- 先暂停派单和通知，核对在途任务。移除 Grok 连接器、Skill，暂停例程，并在 T3 撤销 Bridge 授权。关闭登录启动后退出应用。仅移到废纸篓不会撤销云端授权。
+- 任务核对、分页读取、本机发现和 OAuth 客户端部分逻辑源自 Kitchen Pass 的 b91efd0 版本，保留其 [MIT 许可](docs/KITCHEN-PASS-LICENSE)。
 
-除程序入口和技术文档外，以上模块均为预留目录。实际密钥、Webhook 地址和本地运行数据不得提交到仓库。
+参阅 [v3 技术设计](docs/TECH-DESIGN-v3.md)、[分段验证](docs/TECH-DESIGN-v2.md) 和 [初始方案](docs/TECH-DESIGN.md)。设计中的放行条件不代表均已交付。
