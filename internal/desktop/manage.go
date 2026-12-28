@@ -56,7 +56,7 @@ func (h *host) manage(cmd command) error {
 		h.route = delivery.Route{}
 		h.routeCode = ""
 		h.mu.Unlock()
-		return errors.Join(vault.Set("oauth", nil), vault.Set("webhook", nil))
+		return h.credentials.Clear()
 	}
 	return errors.New("未知操作")
 }

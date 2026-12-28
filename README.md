@@ -42,7 +42,7 @@ make dmg
 
 ## 数据与停用
 
-- Mac 的凭据和加密密钥保存在当前用户钥匙串。Windows 使用当前用户 DPAPI、LocalAppData 下的 Grok T3 Bridge 目录及仅限当前用户的命名管道。Mac 的 SQLite 和 Unix socket 位于当前用户的 Library/Application Support/Grok T3 Bridge。不要把运行目录复制进仓库。
+- 从 v0.3.2 起，Mac 钥匙串只保留数据库主密钥，T3 授权和 Webhook 通过现有 AES-GCM 加密记录保存。首次升级会读取旧条目，写入并回读验证后清理，期间可能多次请求授权。清理中断可重启继续，降回旧版需要重新配置连接。Windows 使用当前用户 DPAPI、LocalAppData 下的 Grok T3 Bridge 目录及仅限当前用户的命名管道。Mac 的 SQLite 和 Unix socket 位于当前用户的 Library/Application Support/Grok T3 Bridge。不要把运行目录复制进仓库。
 - 后台不对公网暴露端口。授权回调仅临时监听回环地址。新派单依赖 Grok 桌面端，Mac 休眠或退出期间不能保证实时通知。
 - 先暂停派单和通知，核对在途任务。移除 Grok 连接器、Skill，暂停例程，并在 T3 撤销 Bridge 授权。关闭登录启动后退出应用。仅移到废纸篓不会撤销云端授权。
 - 任务核对、分页读取、本机发现、OAuth 客户端及自动更新的部分逻辑源自 Kitchen Pass 的 b91efd0 版本，保留其 [MIT 许可](docs/KITCHEN-PASS-LICENSE)。

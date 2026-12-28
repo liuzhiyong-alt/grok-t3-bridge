@@ -20,6 +20,9 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
+//go:embed pigeon.png
+var pigeon []byte
+
 //go:embed index.html
 var index []byte
 
@@ -41,6 +44,11 @@ func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Write(index)
+		return
+	}
+	if r.URL.Path == "/pigeon.png" {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(pigeon)
 		return
 	}
 	if r.URL.Path == "/ui.js" {
@@ -118,7 +126,7 @@ func (h *host) action(cmd command) error {
 		if cmd.Value == "" || cmd.Value != h.routeCode {
 			return errors.New("验证码不匹配")
 		}
-		if err := vault.Set("webhook", h.route); err != nil {
+		if err := h.credentials.SaveRoute(h.route); err != nil {
 			return err
 		}
 		h.engine.SetRoute(h.route)
@@ -163,14 +171,14 @@ func (h *host) saveRoots(codeRoot, workRoot string) error {
 	})
 }
 
-// authorize 在系统浏览器授权，完成后直接写入钥匙串。
+// authorize 在系统浏览器授权，完成后保存至本机凭据库。
 func (h *host) authorize() {
 	defer h.pending.Store(false)
 	ctx, cancel := context.WithTimeout(h.ctx, 8*time.Minute)
 	defer cancel()
 	a, err := t3.Login(ctx, openURL)
 	if err == nil {
-		err = vault.Set("oauth", a)
+		err = h.credentials.SaveAuth(a)
 	}
 	if err == nil {
 		h.engine.Connect(h.ctx, a)

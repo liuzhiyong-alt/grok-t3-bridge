@@ -63,10 +63,9 @@ jobs:
           files=(grok-t3-bridge-darwin-arm64.dmg grok-t3-bridge-darwin-arm64.zip grok-t3-bridge-windows-amd64.exe)
           sha256sum "${files[@]}" > SHA256SUMS
           cat > notes.md <<'NOTES'
-          动态提供 T3 原生 MCP 工具，支持多仓需求工作区、会话跟踪和异步通知。
+          送信鸽图标现已用于侧边栏和菜单栏。圆点表示有待处理任务，感叹号表示连接异常。
 
-          - 新会话默认 Full Access，允许执行命令和修改文件。可显式指定其他模式。项目写入需要在 T3 授权页授予 Full Access。
-          - 升级后刷新 Grok 连接器并更新 Skill，已有会话保留原执行模式。
+          macOS 将 T3 授权和 Webhook 迁入本机加密数据库，日常启动只读取一次主密钥。首次升级可能仍需多次批准钥匙串访问。迁移后降级到旧版需要重新配置连接。已安装用户可直接在应用内检查更新。
 
           - Apple Silicon Mac 请下载 DMG。先退出旧版，拖到原安装位置。ZIP 供应用内更新使用。个人版使用临时签名，未经 Apple 公证，升级时可能需要再次授权钥匙串。
           - Windows x64 请将 EXE 放在固定的可写目录，连接器参数填 `--mcp`。需要 WebView2。Windows 版未做双端真机联调。

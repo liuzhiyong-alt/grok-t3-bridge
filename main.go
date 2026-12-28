@@ -6,11 +6,9 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/desktop"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/gateway"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/store"
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/tasks"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/vault"
 	"os"
@@ -85,16 +83,13 @@ func run() error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer func() { cancel(); e.Wait() }()
-	var a t3.Auth
-	var r delivery.Route
-	if err = vault.Get("oauth", &a); err != nil {
-		return err
-	}
-	if err = vault.Get("webhook", &r); err != nil {
+	credentials := vault.NewCredentials(db)
+	a, r, err := credentials.Load()
+	if err != nil {
 		return err
 	}
 	e.SetRoute(r)
 	e.Connect(ctx, a)
 	e.Start(ctx)
-	return desktop.Run(ctx, e)
+	return desktop.Run(ctx, e, credentials)
 }

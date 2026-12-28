@@ -43,8 +43,8 @@ aside strong {
   align-items: center;
   gap: 10px;
 }
-svg {
-  color: var(--green);
+aside strong img {
+  border-radius: 24%;
 }
 main {
   margin-left: 204px;

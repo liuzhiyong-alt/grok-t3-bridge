@@ -2,14 +2,11 @@
 package desktop
 
 import (
-	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	"image/color"
-	"image/png"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,11 +20,13 @@ import (
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/tasks"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/update"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/vault"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 )
 
 type host struct {
+	credentials              *vault.Credentials
 	ctx                      context.Context
 	engine                   *tasks.Engine
 	app                      *application.App
@@ -44,9 +43,9 @@ type host struct {
 }
 
 // Run 由 Helper 主线程运行，后台登录时默认不弹出窗口。
-func Run(ctx context.Context, e *tasks.Engine) error {
+func Run(ctx context.Context, e *tasks.Engine, credentials *vault.Credentials) error {
 	exe, _ := os.Executable()
-	h := &host{ctx: ctx, engine: e, dir: contentDir(exe)}
+	h := &host{credentials: credentials, ctx: ctx, engine: e, dir: contentDir(exe)}
 	h.login = h.system("status")
 	if err := h.startUpdates(); err != nil {
 		return err
@@ -131,20 +130,24 @@ func (h *host) native(ctx context.Context, method string, params json.RawMessage
 	}
 }
 
-// icon 绘制适配深浅色的桥形模板图标。
-func icon(alert bool) []byte {
-	im := image.NewAlpha(image.Rect(0, 0, 44, 44))
-	for x := 3; x < 41; x++ {
-		for y := 4; y < 40; y++ {
-			d := (x-22)*(x-22) + (y-32)*(y-32)
-			if y >= 29 && y <= 32 || y <= 31 && d >= 220 && d <= 324 || y >= 18 && y < 37 && (x >= 9 && x <= 12 || x >= 31 && x <= 34) || alert && x >= 20 && x <= 23 && (y < 10 || y > 18 && y < 26) {
-				im.SetAlpha(x, y, color.Alpha{A: 255})
-			}
-		}
+//go:embed tray.png
+var trayNormal []byte
+
+//go:embed pending.png
+var trayPending []byte
+
+//go:embed offline.png
+var trayOffline []byte
+
+// trayImage 连接中断时优先提醒连接问题，任务数仍在菜单内可见。
+func trayImage(offline, pending bool) []byte {
+	if offline {
+		return trayOffline
 	}
-	var b bytes.Buffer
-	png.Encode(&b, im)
-	return b.Bytes()
+	if pending {
+		return trayPending
+	}
+	return trayNormal
 }
 
 // tray 通过低频状态快照刷新，点击图标直接展开菜单。
@@ -164,14 +167,14 @@ func (h *host) tray() {
 	m.AddSeparator()
 	m.Add("退出 Grok T3 Bridge").OnClick(func(*application.Context) { go h.quit() })
 	tray := h.app.SystemTray.New()
-	setIcon := func(alert bool) {
+	setIcon := func(data []byte) {
 		if runtime.GOOS == "windows" {
-			tray.SetIcon(icon(alert))
+			tray.SetIcon(data)
 			return
 		}
-		tray.SetTemplateIcon(icon(alert))
+		tray.SetTemplateIcon(data)
 	}
-	setIcon(false)
+	setIcon(trayNormal)
 	tray.SetMenu(m)
 	tray.SetTooltip("Grok T3 Bridge")
 	h.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
@@ -222,7 +225,7 @@ func (h *host) tray() {
 							counts.SetLabel(total)
 							pause.SetLabel(action)
 							quiet.SetLabel(notification)
-							setIcon(pending > 0 || s.Streams != 3)
+							setIcon(trayImage(!s.Connected || s.Streams != 3, pending > 0))
 						})
 					}
 				}

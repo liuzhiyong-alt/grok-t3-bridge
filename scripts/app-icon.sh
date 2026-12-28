@@ -16,3 +16,12 @@ for size in 16 32 128 256 512; do
   done
 done
 iconutil -c icns "$icons" -o macos/AppIcon.icns
+
+# 侧栏复用完整原稿，菜单栏在同一剪影上叠加待办点或连接异常标志。
+assets=internal/desktop
+sips -z 96 96 macos/AppIcon.png --out "$assets/pigeon.png" >/dev/null
+rsvg-convert macos/Tray.svg -o "$assets/tray.png"
+sed 's|<!-- 状态 -->|<circle cx="36" cy="8" r="5"/>|' macos/Tray.svg |
+  rsvg-convert -o "$assets/pending.png"
+sed 's|<!-- 状态 -->|<path d="M36 4V10M36 15H36.1" stroke="black" stroke-width="3.6" stroke-linecap="round"/>|' macos/Tray.svg |
+  rsvg-convert -o "$assets/offline.png"
