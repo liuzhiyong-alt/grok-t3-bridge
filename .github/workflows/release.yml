@@ -27,6 +27,7 @@ jobs:
         shell: bash
         run: |
           node --check internal/desktop/ui.js
+          node --test internal/desktop/ui.test.mjs
           go test ./...
           go vet ./...
       - name: Package and verify MCP
