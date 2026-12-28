@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -22,12 +23,16 @@ func (c *Client) ResolveProject(ctx context.Context, root string) (Target, error
 	if err != nil || !filepath.IsAbs(path) || strings.Contains(strings.ToLower(path), "tv-zone") {
 		return result, errors.New("请选择个人项目根目录")
 	}
+	bin := "/usr/bin/git"
+	if runtime.GOOS == "windows" {
+		bin = "git.exe"
+	}
 	git := func(args ...string) (string, error) {
-		out, err := exec.CommandContext(ctx, "/usr/bin/git", append([]string{"-C", path}, args...)...).Output()
+		out, err := exec.CommandContext(ctx, bin, append([]string{"-C", path}, args...)...).Output()
 		return strings.TrimSpace(string(out)), err
 	}
 	actual, err := git("rev-parse", "--show-toplevel")
-	if err != nil || actual != path {
+	if err != nil || filepath.Clean(actual) != path {
 		return result, errors.New("请选择 Git 仓库根目录")
 	}
 	remote, err := git("remote")

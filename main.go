@@ -15,11 +15,17 @@ import (
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/vault"
 	"os"
 	"path/filepath"
-	"syscall"
 )
 
 // main 仅输出脱敏诊断，不在加载失败时重复派单。
 func main() {
+	// Windows 单文件发行版复用当前程序提供 stdio，避免升级后连接器版本滞后。
+	if len(os.Args) == 2 && os.Args[1] == "--mcp" {
+		if gateway.Stdio(os.Stdin, os.Stdout) != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		desktop.Report(err.Error())
@@ -28,13 +34,16 @@ func main() {
 
 // run 按单实例、密钥、存储、服务、桌面的顺序启动，按逆序退出。
 func run() error {
-	syscall.Umask(0077)
+	privateDefaults()
+	if err := waitPrevious(); err != nil {
+		return err
+	}
 	dir := gateway.Home()
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.IsDir() || !privateDir(info) {
 		return errors.New("请检查应用数据目录权限")
 	}
 	lock, err := os.OpenFile(filepath.Join(dir, "instance.lock"), os.O_CREATE|os.O_RDWR, 0600)
@@ -42,10 +51,11 @@ func run() error {
 		return err
 	}
 	defer lock.Close()
-	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if err != syscall.EWOULDBLOCK {
-			return err
-		}
+	owned, err := claim(lock)
+	if err != nil {
+		return err
+	}
+	if !owned {
 		gateway.Forward(gateway.Call{Name: "show"})
 		return nil
 	}

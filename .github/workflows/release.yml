@@ -1,0 +1,71 @@
+name: Bridge
+on:
+  push:
+    branches: ['feat/local-bridge']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Build ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Verify
+        shell: bash
+        run: |
+          node --check internal/desktop/ui.js
+          go test ./...
+          go vet ./...
+      - name: Package and verify MCP
+        shell: bash
+        run: |
+          version=v0.0.0
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="$GITHUB_REF_NAME"; fi
+          bash scripts/package.sh "$version"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridge-${{ matrix.os }}
+          path: dist/release/grok-t3-bridge-*
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bridge-*
+          path: release
+          merge-multiple: true
+      - name: Publish verified packages
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(grok-t3-bridge-darwin-arm64.dmg grok-t3-bridge-darwin-arm64.zip grok-t3-bridge-windows-amd64.exe)
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat > notes.md <<'NOTES'
+          在个人 Grok Bot 中派发 T3 Code 任务，按原会话追问，支持并行任务、Webhook 状态通知和本机任务中心。
+
+          - Apple Silicon Mac 请下载 DMG。先退出旧版，拖到原安装位置。ZIP 供应用内更新使用。个人版使用临时签名，未经 Apple 公证，升级时可能需要再次授权钥匙串。
+          - Windows x64 请将 EXE 放在固定的可写目录，连接器参数填 `--mcp`。需要 WebView2。Windows 版未做双端真机联调。
+          - 启动时和每 6 小时自动检查，校验下载后经确认安装。私有仓库要求 GitHub CLI 已登录且可读取本仓库。
+          NOTES
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Grok T3 Bridge $GITHUB_REF_NAME" --notes-file notes.md "${files[@]}" SHA256SUMS

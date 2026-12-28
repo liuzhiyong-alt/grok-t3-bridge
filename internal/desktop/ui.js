@@ -66,6 +66,41 @@ function toast(s) {
   clearTimeout(timer);
   timer = setTimeout(() => ($("toast").textContent = ""), 5000);
 }
+// 将随机码与操作分开，避免把校验码误认作按钮名称。
+function connectionProof(code, verified) {
+  if (!code) return "";
+  const same = code === verified;
+  return '<div class="proof"><div><span>连接校验码</span> <code>' +
+    esc(code) + "</code><p>" +
+    (same ? "已与 Grok 核对。再次调用 bridge_ping 可生成新码。" :
+      "请与 Grok 私聊中的校验码核对。两边相同才确认。") +
+    "</p></div>" + (same ? tag("已确认") : btn("confirm", "确认一致", code)) + "</div>";
+}
+// 设置页展示实际下载和核验结果，明确区分检查与安装。
+function updatePanel(u) {
+  const labels = {
+    idle: "等待检查", source: "本地开发版，不检查更新", latest: "已是最新版本",
+    checking: "正在检查…", found: "发现新版本", available: "当前位置无法替换，请从 GitHub Release 手动安装",
+    downloading: "下载中 " + u.progress + "%", ready: "已下载并通过校验",
+    applying: "正在安装…", installed: "已安装", error: "更新失败",
+  };
+  const version = u.new_version ? "  →  " + u.new_version : "";
+  const when = Date.parse(u.last_checked);
+  const detail = [labels[u.status], u.check_error || u.error,
+    when > 0 ? "上次检查 " + new Date(when).toLocaleString("zh-CN") : ""].filter(Boolean).join(" · ");
+  let actions = "";
+  if (u.status === "ready") {
+    actions = btn("update", "安装并重启", "install", "primary") +
+      (u.dismissed ? "" : btn("update", "稍后提醒", "later"));
+  } else if (!["checking","applying","downloading","source"].includes(u.status)) {
+    actions = btn("update", "检查更新", "check");
+  }
+  return "<h2>软件更新</h2>" + group(
+    row("Grok T3 Bridge " + u.current_version + version, detail,
+      '<div class="actions">' + actions + "</div>") +
+    row("自动更新", "启动时和每 6 小时检查 GitHub Release，自动下载并校验，确认后安装。私有仓库需要 GitHub CLI 已登录。")
+  );
+}
 // 连接向导按真实状态呈现可恢复的步骤。
 function setup(s, c) {
   const models = (s.Models || [])
@@ -85,7 +120,7 @@ function setup(s, c) {
   return (
     intro(
       "连接与设置",
-      "按顺序完成首次连接。授权和通知密钥保存在这台 Mac 的钥匙串。",
+      "按顺序完成首次连接。授权和通知密钥由本机系统加密保管。",
     ) +
     group(
       row(
@@ -118,14 +153,15 @@ function setup(s, c) {
             models +
             "</select></div></div>"
           : "") +
-        '<div class="row"><div><strong>03　Grok 本机连接器</strong><p>在 Grok Bot 的「连接应用」添加自定义连接器，选择「命令 → 这台电脑」。粘贴下方路径，参数留空。在普通聊天调用 bridge_ping 并核对返回码。</p><code>' +
+        '<div class="row"><div><strong>03　Grok 本机连接器</strong><p>在 Grok Bot 的「连接应用」添加自定义连接器，选择「命令 → 这台电脑」。粘贴下方路径，' + (data.windows ? "参数填写 --mcp。" : "参数留空。") + '在 Grok 私聊中调用 bridge_ping 获取连接校验码。</p><code>' +
         esc(data.command) +
         '</code><div class="actions">' +
         btn("copy", "复制命令") +
         btn("copy", "复制 Skill", "skill") +
-        (s.Probe ? btn("confirm", "确认 " + s.Probe, s.Probe) : "") +
         (c.Probe ? tag("已验证") : "") +
-        "</div></div></div>" +
+        "</div>" +
+        connectionProof(s.Probe, c.Probe) +
+        "</div></div>" +
         '<div class="row"><div><strong>04　结果通知</strong><p>将例程指令发送给个人 Bot。在例程详情复制地址和密钥，依次粘贴到安全输入框。收到测试消息后输入校验码。</p><div class="actions">' +
         btn("copy", "复制例程指令", "routine") +
         btn("route", c.Route ? "更换并验证" : "配置并试发") +
@@ -159,6 +195,7 @@ function setup(s, c) {
           btn("quiet", c.Quiet ? "恢复通知" : "暂停通知"),
         ),
     ) +
+    updatePanel(data.update) +
     "<h2>个人项目 · 试用</h2>" +
     group(
       '<div class="row"><div class="project"><strong>开发别名 personal</strong><p>仅允许一个由你确认的个人 Git 仓库。T3 使用独立工作树，仅外发状态。受监督模式无法保证只读，禁止接入公司项目。</p>' +
@@ -192,7 +229,8 @@ function render() {
   $("health").innerHTML =
     '<strong style="margin:0;font-size:13px">' +
     (s.Streams === 3 ? "●  T3 已连接" : "○  等待连接") +
-    "</strong><small>Bridge 0.1.0 · 本机</small>";
+    "</strong><small>Bridge " + esc(data.update.current_version) +
+    (data.update.new_version && !data.update.dismissed ? " · 有新版本" : " · 本机") + "</small>";
   let html = "";
   if (page === "setup") html = setup(s, c);
   if (page === "tasks") html = taskRows(jobs, c, expanded);

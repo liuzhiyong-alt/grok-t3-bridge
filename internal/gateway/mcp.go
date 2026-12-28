@@ -7,10 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/version"
 	"io"
-	"net"
-	"os"
-	"path/filepath"
+
 	"strings"
 	"time"
 )
@@ -32,33 +31,11 @@ type Request struct {
 
 const max = 128 << 10
 
-// Home 返回当前用户的私有存储目录。
-func Home() string {
-	h, err := os.UserHomeDir()
-	if err != nil {
-		panic(err)
-	}
-	return filepath.Join(h, "Library", "Application Support", "Grok T3 Bridge")
-}
-
-// socket 返回当前用户的短路径。
-func socket() string { return filepath.Join(Home(), "bridge.sock") }
-
-// Serve 仅在宿主已取得排他锁时清理旧套接字，文件权限由用户私有目录保护。
+// Serve 仅允许当前用户通过本机通道操作。
 func Serve(ctx context.Context, handle func(Call) Reply) error {
-	path := socket()
-	if stat, e := os.Lstat(path); e == nil && stat.Mode()&os.ModeSocket != 0 {
-		if err := os.Remove(path); err != nil {
-			return err
-		}
-	}
-	l, e := net.Listen("unix", path)
-	if e != nil {
-		return e
-	}
-	if e = os.Chmod(path, 0600); e != nil {
-		l.Close()
-		return e
+	l, err := listen()
+	if err != nil {
+		return err
 	}
 	go func() {
 		defer l.Close()
@@ -84,7 +61,7 @@ func Serve(ctx context.Context, handle func(Call) Reply) error {
 
 // Forward 适配器只发一个本机请求，不接触数据库、凭据和 T3。
 func Forward(c Call) Reply {
-	conn, err := net.DialTimeout("unix", socket(), time.Second)
+	conn, err := dial()
 	if err != nil {
 		return Reply{Error: "Bridge 未运行，请打开应用"}
 	}
@@ -134,7 +111,7 @@ func respond(r Request, forward func(Call) Reply) obj {
 		default:
 			p.ProtocolVersion = "2025-06-18"
 		}
-		msg["result"] = obj{"protocolVersion": p.ProtocolVersion, "serverInfo": obj{"name": "grok-t3-bridge", "version": "0.1.0"}, "capabilities": obj{"tools": obj{}}}
+		msg["result"] = obj{"protocolVersion": p.ProtocolVersion, "serverInfo": obj{"name": "grok-t3-bridge", "version": version.Current}, "capabilities": obj{"tools": obj{}}}
 	case "ping":
 		msg["result"] = obj{}
 	case "tools/list":

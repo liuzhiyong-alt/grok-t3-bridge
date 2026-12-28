@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
-	"os/exec"
+
 	"strings"
 	"time"
 
@@ -22,7 +22,7 @@ func confirm(label string) bool {
 	return yes
 }
 
-// manage 本地敏感操作不提供给外部 MCP。项目登记必须由用户在 Mac 上明确确认。
+// manage 本地敏感操作不提供给外部 MCP。项目登记必须由用户在本机明确确认。
 func (h *host) manage(cmd command) error {
 	switch cmd.Action {
 	case "open":
@@ -78,13 +78,13 @@ func (h *host) openThread(key string) error {
 			continue
 		}
 		if target, ok := threadURL(j.Binding); ok {
-			return exec.Command("/usr/bin/open", target).Run()
+			return openURL(target)
 		}
 	}
 	return errors.New("没有可核验的原会话链接，请在 T3 按标题查找")
 }
 
-// threadURL 把 MCP 返回的会话引用转换为 macOS 注册的 T3 应用链接。
+// threadURL 把 MCP 返回的会话引用转换为 系统注册的 T3 应用链接。
 // 只保留环境和会话两个精确路径段，不允许附带 prompt 或其他操作。
 func threadURL(b t3.Binding) (string, bool) {
 	raw := b.Link

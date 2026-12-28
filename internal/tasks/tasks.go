@@ -11,6 +11,7 @@ import (
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/store"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/version"
 	"slices"
 	"strings"
 	"sync"
@@ -190,7 +191,7 @@ func (e *Engine) Call(method string, in Input) (any, error) {
 		e.mu.Lock()
 		e.lastPing = code
 		e.mu.Unlock()
-		return map[string]string{"version": "0.1.0", "verification": code}, nil
+		return map[string]string{"version": version.Current, "verification": code}, nil
 	}
 	_, models, ready := e.clientState()
 	var output any

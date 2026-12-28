@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/version"
 	"io"
 	"mime"
 	"net/http"
@@ -55,7 +56,7 @@ func (c *Client) post(ctx context.Context, method string, p object) (*http.Respo
 	if state.Origin != c.Origin || c.Token == "" || c.Expires > 0 && time.Now().Unix() >= c.Expires {
 		return nil, errors.New("T3 地址变化或授权过期，请重新授权")
 	}
-	p["_meta"] = object{"io.modelcontextprotocol/protocolVersion": protocol, "io.modelcontextprotocol/clientInfo": object{"name": "Grok T3 Bridge", "version": "0.1.0"}, "io.modelcontextprotocol/clientCapabilities": object{"extensions": object{"io.modelcontextprotocol/events": object{}}}}
+	p["_meta"] = object{"io.modelcontextprotocol/protocolVersion": protocol, "io.modelcontextprotocol/clientInfo": object{"name": "Grok T3 Bridge", "version": version.Current}, "io.modelcontextprotocol/clientCapabilities": object{"extensions": object{"io.modelcontextprotocol/events": object{}}}}
 	data, err := json.Marshal(object{"jsonrpc": "2.0", "id": 1, "method": method, "params": p})
 	if err != nil {
 		return nil, err

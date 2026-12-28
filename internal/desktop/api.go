@@ -12,11 +12,12 @@ import (
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/vault"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
+
+	"github.com/liuzhiyong-alt/grok-t3-bridge/bot"
+	"runtime"
+
 	"slices"
-	"strconv"
+
 	"strings"
 	"time"
 )
@@ -75,12 +76,14 @@ func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"state": state, "login": h.login, "message": h.notice, "command": filepath.Join(h.dir, "MacOS/grok-t3-mcp"), "checking": h.pending.Load()})
+	json.NewEncoder(w).Encode(map[string]any{"state": state, "login": h.login, "message": h.notice, "command": h.connector(), "checking": h.pending.Load(), "windows": runtime.GOOS == "windows", "update": h.updates.Status()})
 }
 
 // action 只允许固定管理操作。模型、授权以及回调路由不能通过 MCP 修改。
 func (h *host) action(cmd command) error {
 	switch cmd.Action {
+	case "update":
+		return h.updateAction(cmd.Value)
 	case "status":
 		return nil
 	case "authorize":
@@ -93,19 +96,11 @@ func (h *host) action(cmd command) error {
 		if cmd.Value != "enable" && cmd.Value != "disable" {
 			return errors.New("未知登录项操作")
 		}
-		// 交给独立启动器完成托管切换，避免注销时杀死负责后续启动的进程。
-		if !confirm("切换登录项将短暂重启菜单栏服务。已登记的任务会自动核对，是否继续？") {
-			return nil
-		}
-		if err := exec.Command("/usr/bin/open", "-n", filepath.Dir(h.dir), "--args", cmd.Value, strconv.Itoa(os.Getpid())).Run(); err != nil {
-			return errors.New("无法启动登录项管理程序")
-		}
-		time.AfterFunc(350*time.Millisecond, func() { application.InvokeAsync(func() { h.app.Quit() }) })
-		return nil
+		return h.changeLogin(cmd.Value)
 	case "copy":
-		text := filepath.Join(h.dir, "MacOS/grok-t3-mcp")
+		text := h.connector()
 		if cmd.Value == "skill" || cmd.Value == "routine" {
-			data, err := os.ReadFile(filepath.Join(h.dir, "Resources/bot", cmd.Value+".md"))
+			data, err := bot.Templates.ReadFile(cmd.Value + ".md")
 			if err != nil {
 				return errors.New("模板不可用")
 			}
@@ -173,7 +168,7 @@ func (h *host) authorize() {
 	defer h.pending.Store(false)
 	ctx, cancel := context.WithTimeout(h.ctx, 8*time.Minute)
 	defer cancel()
-	a, err := t3.Login(ctx, func(address string) error { return exec.Command("/usr/bin/open", address).Run() })
+	a, err := t3.Login(ctx, openURL)
 	if err == nil {
 		err = vault.Set("oauth", a)
 	}

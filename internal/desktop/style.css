@@ -199,3 +199,19 @@ details {
   flex: 1;
   min-width: 180px;
 }
+.proof {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rule);
+}
+.proof code {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: .13em;
+  margin-left: 6px;
+  color: var(--green);
+}

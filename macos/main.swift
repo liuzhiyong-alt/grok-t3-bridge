@@ -76,6 +76,12 @@ func activateManaged() {
 
 do {
     switch action {
+    case "updated":
+        try waitForExit()
+        if !signed && agent.status() == "enabled" {
+            guard agent.start() else { throw PersonalAgent.Failure.bootstrap }
+            activateManaged()
+        } else { launch() }
     case "status": print(signed ? state() : agent.status())
     case "enable":
         try waitForExit()
