@@ -43,6 +43,12 @@ static char* prompt(const char* label) {
  if([a runModal]!=NSAlertFirstButtonReturn)return NULL;
  return strdup(field.stringValue.UTF8String);
 }
+// confirm 让用户核实会产生外部操作或丢弃本机记录的动作。
+static int confirm(const char* label) {
+ NSAlert* a=[NSAlert new];a.messageText=@"Grok T3 Bridge";a.informativeText=@(label);
+ [a addButtonWithTitle:@"取消"];[a addButtonWithTitle:@"确认"];
+ return [a runModal]==NSAlertSecondButtonReturn;
+}
 */
 import "C"
 import (
@@ -95,4 +101,11 @@ func Prompt(label string) string {
 	}
 	defer C.free(unsafe.Pointer(s))
 	return C.GoString(s)
+}
+
+// Confirm 在主线程要求用户确认敏感的本机操作。
+func Confirm(label string) bool {
+	l := C.CString(label)
+	defer C.free(unsafe.Pointer(l))
+	return C.confirm(l) != 0
 }

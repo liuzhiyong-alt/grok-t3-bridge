@@ -20,10 +20,11 @@ import (
 type Config struct {
 	Model                                     t3.Model
 	Pause, Quiet, QueryOnly, Summary, Enabled bool
-	Route, Probe, Project, Base, Alias        string
+	Route, Probe, Project, Base, Alias, Root  string
 	Remote                                    bool
 }
 type Job struct {
+	Root                                                                      string
 	Key, Digest, Title, Message, Ref, State, ResultRun, Summary, Route, Error string
 	Revision, Checks                                                          int
 	Created, Updated, Next, Waiting                                           int64
@@ -64,6 +65,8 @@ type Engine struct {
 	route    delivery.Route
 	wake     chan struct{}
 	lastPing string
+	lastCall int64
+	beats    map[string]int64
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
 }
@@ -73,13 +76,15 @@ type Status struct {
 	Streams      int
 	Issue, Probe string
 	Expires      int64
+	LastCall     int64
+	Beats        map[string]int64
 	Jobs         []Job
 	Notices      []delivery.Entry
 }
 
 // New 恢复中断状态。未确认的提交只能查证，禁止回到待派发队列。
 func New(db *store.DB) (*Engine, error) {
-	e := &Engine{DB: db, wake: make(chan struct{}, 1)}
+	e := &Engine{DB: db, beats: map[string]int64{}, wake: make(chan struct{}, 1)}
 	err := db.Update(func(t *store.Tx) error {
 		for _, j := range store.All[Job](t, "operations") {
 			if j.State == "dispatching" {
@@ -128,7 +133,11 @@ func (e *Engine) clientState() (*t3.Client, []t3.Model, bool) {
 // Status 仅供本地桌面使用，正文、请求摘要和凭据不进界面。
 func (e *Engine) Status() (Status, error) {
 	e.mu.RLock()
-	s := Status{Models: e.models, Streams: len(e.streams), Issue: e.issue, Probe: e.lastPing}
+	beats := map[string]int64{}
+	for n, tm := range e.beats {
+		beats[n] = tm
+	}
+	s := Status{LastCall: e.lastCall, Beats: beats, Models: e.models, Streams: len(e.streams), Issue: e.issue, Probe: e.lastPing}
 	if e.client != nil {
 		s.Expires = e.client.Expires
 	}
@@ -149,7 +158,7 @@ func (e *Engine) Status() (Status, error) {
 // visible 按创建时与当前策略中更严格的权限裁剪。
 func visible(t *store.Tx, j Job, c Config) View {
 	v := View{Ref: j.Ref, Revision: j.Revision, State: j.State, Notification: "off"}
-	if j.Route != "" {
+	if j.Route != "" && c.Route == j.Route && !c.QueryOnly {
 		v.Notification = "enabled"
 	}
 	if j.Allowed && c.Summary {
@@ -173,6 +182,9 @@ func latest(t *store.Tx, ref string) (Job, bool) {
 
 // Call 为受限工具提供唯一入口，禁止枚举或操作未登记会话。
 func (e *Engine) Call(method string, in Input) (any, error) {
+	e.mu.Lock()
+	e.lastCall = time.Now().Unix()
+	e.mu.Unlock()
 	if method == "bridge_ping" {
 		code := rand.Text()[:8]
 		e.mu.Lock()
@@ -249,6 +261,9 @@ func register(t *store.Tx, c Config, method string, in Input, models []t3.Model,
 		}
 		return j, nil
 	}
+	if in.Profile != "" {
+		return j, errors.New("UNSUPPORTED_PROFILE")
+	}
 	if c.Pause || !ready || c.Route == "" && !c.QueryOnly {
 		return j, errors.New("BRIDGE_PAUSED")
 	}
@@ -266,6 +281,9 @@ func register(t *store.Tx, c Config, method string, in Input, models []t3.Model,
 			return j, errors.New("PROJECT_DISABLED")
 		}
 		j.Ref, j.Title, j.Revision, j.Previous, j.Model, j.Project = old.Ref, old.Title, old.Revision+1, old.Binding, old.Model, old.Project
+		j.Root = old.Root
+		j.Base = old.Base
+		j.Remote = old.Remote
 		j.Previous.RunID = old.ResultRun
 		j.Allowed = j.Allowed && old.Allowed
 	} else {
@@ -276,6 +294,7 @@ func register(t *store.Tx, c Config, method string, in Input, models []t3.Model,
 			if c.Project == "" || in.Target.Alias != c.Alias || in.Target.Intent != "develop" || c.Base == "" {
 				return j, errors.New("PROJECT_DISABLED")
 			}
+			j.Root = c.Root
 			j.Project, j.Base, j.Remote, j.Allowed = c.Project, c.Base, c.Remote, false
 		} else if in.Target.Intent != "" && in.Target.Intent != "scratch" {
 			return j, errors.New("UNSUPPORTED_INTENT")

@@ -36,3 +36,12 @@ make dmg
 - 任务核对、分页读取、本机发现和 OAuth 客户端部分逻辑源自 Kitchen Pass 的 b91efd0 版本，保留其 [MIT 许可](docs/KITCHEN-PASS-LICENSE)。
 
 参阅 [v3 技术设计](docs/TECH-DESIGN-v3.md)、[分段验证](docs/TECH-DESIGN-v2.md) 和 [初始方案](docs/TECH-DESIGN.md)。设计中的放行条件不代表均已交付。
+
+## 个人版和团队签名版
+
+- 个人临时签名版在用户同意开启后，写入当前用户的 `~/Library/LaunchAgents/app.grokt3.bridge.personal.plist`。切换开关会重启菜单栏服务。异常退出由 launchd 恢复，正常退出后保持停止，重新打开应用或下次登录可恢复。
+- 具有 Apple 团队身份的正式签名版使用 SMAppService。切换签名类型或移动安装目录前，先在旧应用关闭登录启动。两种方式均不修改 T3 和 Grok 本身的启动项。
+- 原会话跳转、通知、搜索、清理与重新核对均在应用内操作。默认清理 7 天以前已结束任务的正文，30 天清除其映射和去重记录。有积压或待核对的任务保留。
+- 个人项目试用需要在设置中登记一个已在 T3 打开的个人 Git 项目。只在用户明确要求开发时使用 `target: {"project_alias":"personal","intent":"develop"}`。核对项目和主干后请求独立工作树，项目任务只传状态。未提供可强制只读的执行权限时，拒绝 inspect。
+
+详细边界和证据见[本地验收记录](docs/LOCAL-ACCEPTANCE.md)。

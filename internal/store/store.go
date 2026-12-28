@@ -158,3 +158,26 @@ func (t *Tx) Delete(bucket, id string) {
 		_, t.err = t.tx.Exec("DELETE FROM records WHERE bucket=? AND id=?", bucket, id)
 	}
 }
+
+// IDs 仅在本机维护事务中枚举非敏感记录键。
+func (t *Tx) IDs(bucket string) []string {
+	if t.err != nil {
+		return nil
+	}
+	rows, e := t.tx.Query("SELECT id FROM records WHERE bucket=?", bucket)
+	if e != nil {
+		t.err = e
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if t.err = rows.Scan(&id); t.err != nil {
+			return nil
+		}
+		out = append(out, id)
+	}
+	t.err = rows.Err()
+	return out
+}

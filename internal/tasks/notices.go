@@ -2,7 +2,7 @@ package tasks
 
 import (
 	"context"
-	"crypto/rand"
+
 	"errors"
 	"fmt"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
@@ -51,19 +51,6 @@ func enqueue(t *store.Tx, j Job) {
 
 // SetRoute 切换本机凭据不会自动确认新的目标。
 func (e *Engine) SetRoute(r delivery.Route) { e.mu.Lock(); e.route = r; e.mu.Unlock() }
-
-// ProbeRoute 手动验证目标，只有用户看到相同代码后才能启用。
-func (e *Engine) ProbeRoute(ctx context.Context) (string, error) {
-	e.mu.RLock()
-	r := e.route
-	e.mu.RUnlock()
-	code := rand.Text()[:8]
-	state, _ := r.Send(ctx, delivery.Notice{Schema: "bridge.notice.v1", ID: rand.Text(), Ref: code, Kind: "verification", Revision: 1})
-	if state != "accepted" {
-		return "", fmt.Errorf("验证通知未确认受理 (%s)", state)
-	}
-	return code, nil
-}
 
 // Replay 手动补发只能复用原路由与原版本，明确提示可能重复。
 func (e *Engine) Replay(id string) error {

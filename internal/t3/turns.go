@@ -8,10 +8,12 @@ import (
 
 // Binding 只标识一个已经确认的主会话与轮次。
 type Binding struct {
+	Branch                                                     string
 	ThreadID, RunID, ProjectID, Link, MessageID, EnvironmentID string
 	ModelSelection                                             Model
 }
 type Request struct {
+	Root                                       string
 	Key, Title, Message, Project, Base, Branch string
 	Remote                                     bool
 	Model                                      Model
@@ -24,6 +26,12 @@ var ErrTaken = errors.New("会话活动或权限变化，请在 T3 核对")
 // Dispatch 仅对首次提交创建会话。追问固定原会话且不重置上下文。
 func (c *Client) Dispatch(ctx context.Context, r Request) (Binding, error) {
 	var b Binding
+	if r.Project != "" {
+		target, err := c.ResolveProject(ctx, r.Root)
+		if err != nil || target.ID != r.Project || target.Base != r.Base || target.Remote != r.Remote {
+			return b, ErrTaken
+		}
+	}
 	args := object{"clientRequestId": r.Key, "message": r.Message + "\n\n请在最终回复末尾单独写一行「公开摘要：…」。限 300 字，禁止包含路径、代码或敏感信息。如无法安全摘要请省略。"}
 	name := "t3_thread_launch"
 	if r.Previous.ThreadID == "" {
@@ -56,17 +64,21 @@ func (c *Client) Dispatch(ctx context.Context, r Request) (Binding, error) {
 		b.EnvironmentID = r.Previous.EnvironmentID
 		b.ModelSelection = r.Model
 		b.Link = r.Previous.Link
+		b.Branch = r.Previous.Branch
 	} else if r.Project != "" && r.Project != b.ProjectID || b.ModelSelection.Model != "" && b.ModelSelection != r.Model {
 		return Binding{}, ErrTaken
+	}
+	if r.Project != "" && r.Previous.ThreadID == "" {
+		b.Branch = r.Branch
 	}
 	return b, nil
 }
 
 type thread struct {
-	ThreadID, LatestRunID, ActiveRunID, ProjectID, ProviderInstanceID, Model, RuntimeMode, ParentThreadID string
-	Archived, ReadOnly                                                                                    bool
-	PendingRequestCount                                                                                   int
-	MovedTo                                                                                               any
+	ThreadID, LatestRunID, ActiveRunID, ProjectID, ProviderInstanceID, Model, RuntimeMode, ParentThreadID, WorktreePath, Branch string
+	Archived, ReadOnly                                                                                                          bool
+	PendingRequestCount                                                                                                         int
+	MovedTo                                                                                                                     any
 }
 
 // inspect 从当前目标获取元数据，不把上下文正文传给调用方。
@@ -76,6 +88,9 @@ func (c *Client) inspect(ctx context.Context, b Binding) (thread, error) {
 	t := d.Thread
 	if err != nil {
 		return t, err
+	}
+	if b.Branch != "" && (t.Branch != b.Branch || t.WorktreePath == "") {
+		return t, ErrTaken
 	}
 	if t.ThreadID != b.ThreadID || t.ProjectID != b.ProjectID || t.Archived || t.ReadOnly || t.MovedTo != nil || t.ParentThreadID != "" || t.RuntimeMode != "approval-required" {
 		return t, ErrTaken

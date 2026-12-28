@@ -132,9 +132,12 @@ func (h *host) tray() {
 	pause := m.Add("暂停新派单").OnClick(func(*application.Context) {
 		h.engine.Configure(func(c *tasks.Config) error { c.Pause = !c.Pause; return nil })
 	})
+	quiet := m.Add("暂停通知").OnClick(func(*application.Context) {
+		h.engine.Configure(func(c *tasks.Config) error { c.Quiet = !c.Quiet; return nil })
+	})
 	m.Add("复制连接器路径").OnClick(func(*application.Context) { h.app.Clipboard.SetText(filepath.Join(h.dir, "MacOS/grok-t3-mcp")) })
 	m.AddSeparator()
-	m.Add("退出 Grok T3 Bridge").OnClick(func(*application.Context) { h.app.Quit() })
+	m.Add("退出 Grok T3 Bridge").OnClick(func(*application.Context) { go h.quit() })
 	tray := h.app.SystemTray.New()
 	tray.SetTemplateIcon(icon(false))
 	tray.SetMenu(m)
@@ -168,12 +171,17 @@ func (h *host) tray() {
 					if s.Config.Pause {
 						action = "恢复新派单"
 					}
-					if next := label + total + action; next != last {
+					notification := "暂停通知"
+					if s.Config.Quiet {
+						notification = "恢复通知"
+					}
+					if next := label + total + action + notification; next != last {
 						last = next
 						application.InvokeAsync(func() {
 							status.SetLabel(label)
 							counts.SetLabel(total)
 							pause.SetLabel(action)
+							quiet.SetLabel(notification)
 							tray.SetTemplateIcon(icon(pending > 0 || s.Streams != 3))
 						})
 					}
@@ -181,4 +189,22 @@ func (h *host) tray() {
 			}
 		}()
 	})
+}
+
+// quit 菜单退出只停止本机跟踪，不向 T3 发中断请求。
+func (h *host) quit() {
+	s, err := h.engine.Status()
+	active := 0
+	for _, j := range s.Jobs {
+		switch j.State {
+		case "queued", "running", "dispatching", "uncertain", "waiting":
+			active++
+		}
+	}
+	if err != nil || active > 0 {
+		if !confirm(fmt.Sprintf("尚有 %d 个在途任务。退出后 T3 继续执行，Bridge 将暂停跟踪和通知。", active)) {
+			return
+		}
+	}
+	application.InvokeAsync(func() { h.app.Quit() })
 }

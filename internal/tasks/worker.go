@@ -81,6 +81,11 @@ func (e *Engine) watch(ctx context.Context, c *t3.Client, name string) {
 				if err := e.record(key, kind, event); err != nil {
 					return err
 				}
+				e.mu.Lock()
+				if c == e.client {
+					e.beats[name] = time.Now().Unix()
+				}
+				e.mu.Unlock()
 				if kind == "active" {
 					e.mu.Lock()
 					if e.client == c {
@@ -148,6 +153,22 @@ func (e *Engine) record(key, kind string, event t3.Event) error {
 
 // Start 每个操作只允许一个执行者，通知与核对互不阻塞。
 func (e *Engine) Start(ctx context.Context) {
+	e.wg.Go(func() {
+		tick := time.NewTicker(12 * time.Hour)
+		defer tick.Stop()
+		for {
+			if err := e.Clean(time.Now(), false); err != nil {
+				e.mu.Lock()
+				e.issue = "本机历史清理失败"
+				e.mu.Unlock()
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	})
 	e.wg.Go(func() { e.deliver(ctx) })
 	e.wg.Go(func() {
 		busy := map[string]bool{}
@@ -202,7 +223,7 @@ func (e *Engine) claim(busy map[string]bool, ready bool, models []t3.Model) (Job
 				return nil
 			}
 		}
-		if !ready || !c.Enabled || c.Pause || active >= 2 {
+		if !ready || !c.Enabled || active >= 2 {
 			return nil
 		}
 		for _, j := range jobs {
@@ -239,12 +260,15 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 	dispatch := j.State == "dispatching" || j.State == "uncertain"
 	switch j.State {
 	case "dispatching":
-		binding, err = c.Dispatch(ctx, t3.Request{Key: j.Key, Title: j.Title, Message: j.Message, Model: j.Model, Previous: j.Previous, Project: j.Project, Base: j.Base, Remote: j.Remote, Branch: "bridge/" + strings.ToLower(j.Ref)})
+		binding, err = c.Dispatch(ctx, t3.Request{Root: j.Root, Key: j.Key, Title: j.Title, Message: j.Message, Model: j.Model, Previous: j.Previous, Project: j.Project, Base: j.Base, Remote: j.Remote, Branch: "bridge/" + strings.ToLower(j.Ref)})
 	case "uncertain":
 		if j.Revision > 1 {
 			err = t3.ErrTaken
 		} else {
 			binding, err = c.Recover(ctx, j.Key)
+			if err == nil && (binding.ModelSelection != j.Model || j.Project != "" && j.Project != binding.ProjectID) {
+				err = t3.ErrTaken
+			}
 		}
 	default:
 		r, err = c.Resolve(ctx, j.Binding)
@@ -277,7 +301,7 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 		default:
 			j.Checks = 0
 			j.Next = now + 60
-			if live.Next == 0 && j.Next != live.Next {
+			if live.Next == 0 {
 				j.Next = now + 15
 			}
 			apply(t, &j, r, now)

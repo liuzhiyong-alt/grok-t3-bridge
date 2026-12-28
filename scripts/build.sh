@@ -27,7 +27,7 @@ PLIST
 }
 bundle "$root" app.grokt3.bridge 'Grok T3 Bridge'
 bundle "$helper" app.grokt3.bridge.helper BridgeHelper
-swiftc -target arm64-apple-macos13 -O macos/Launcher.swift -o "$root/Contents/MacOS/Grok T3 Bridge"
+swiftc -target arm64-apple-macos13 -O macos/main.swift macos/PersonalAgent.swift -o "$root/Contents/MacOS/Grok T3 Bridge"
 go build -trimpath -o "$root/Contents/MacOS/grok-t3-mcp" ./cmd/grok-t3-mcp
 go build -trimpath -tags production -o "$helper/Contents/MacOS/BridgeHelper" .
 mkdir -p "$root/Contents/Resources/bot"

@@ -199,3 +199,70 @@ func TestInputs(t *testing.T) {
 		t.Fatal("敏感内容泄露")
 	}
 }
+
+// TestCleanup 确认积压阻止清理，撤回后按保留时间清理密文与映射。
+func TestCleanup(t *testing.T) {
+	e, _ := testEngine(t)
+	submit(t, e, "new")
+	ctx := context.Background()
+	j, _ := e.claim(nil, true, e.models)
+	f := fixture{t, ""}
+	e.work(ctx, f, j)
+	s, _ := e.Status()
+	e.work(ctx, f, s.Jobs[0])
+	if err := e.Clean(time.Now(), true); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = e.Status()
+	if len(s.Jobs) != 1 || len(s.Notices) != 1 {
+		t.Fatal("误删积压")
+	}
+	if err := e.Withdraw(s.Notices[0].Notice.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Clean(time.Now().Add(8*24*time.Hour), false); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = e.Status()
+	if len(s.Jobs) != 1 || s.Jobs[0].Title != "" || s.Notices[0].Notice.Summary != "" {
+		t.Fatal("正文清理失败")
+	}
+	if err := e.Clean(time.Now().Add(31*24*time.Hour), false); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = e.Status()
+	if len(s.Jobs)+len(s.Notices) != 0 {
+		t.Fatal("过期映射未清除")
+	}
+}
+
+// TestEvents 接收重复或外部事件时不泄漏其他会话，游标与核对指令同时提交。
+func TestEvents(t *testing.T) {
+	e, _ := testEngine(t)
+	submit(t, e, "events")
+	j, _ := e.claim(nil, true, e.models)
+	e.work(context.Background(), fixture{t, ""}, j)
+	event := t3.Event{Name: "thread.run_settled", EventID: "one", Cursor: "a"}
+	event.Data.ThreadID = "other"
+	if err := e.record("stream", "event", event); err != nil {
+		t.Fatal(err)
+	}
+	event.Data.ThreadID = j.Key
+	event.Data.RunID = j.Key
+	event.EventID = "two"
+	event.Cursor = "b"
+	for range 2 {
+		if err := e.record("stream", "event", event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.DB.Update(func(tx *store.Tx) error {
+		var c string
+		if !tx.Get("cursors", "stream", &c) || c != "b" || len(tx.IDs("inbox")) != 1 || tx.IDs("inbox")[0] != "two" {
+			t.Error("游标或去重错误")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

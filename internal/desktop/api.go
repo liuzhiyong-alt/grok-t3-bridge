@@ -16,12 +16,19 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
 
 //go:embed index.html
 var index []byte
+
+//go:embed ui.js
+var script []byte
+
+//go:embed style.css
+var styles []byte
 
 type command struct {
 	Action, Value string
@@ -35,6 +42,16 @@ func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Write(index)
+		return
+	}
+	if r.URL.Path == "/ui.js" {
+		w.Header().Set("Content-Type", "text/javascript")
+		w.Write(script)
+		return
+	}
+	if r.URL.Path == "/style.css" {
+		w.Header().Set("Content-Type", "text/css")
+		w.Write(styles)
 		return
 	}
 	if r.URL.Path != "/api" || r.Method != "POST" || r.Header.Get("X-Bridge") != "local" {
@@ -73,13 +90,17 @@ func (h *host) action(cmd command) error {
 		go h.authorize()
 		return nil
 	case "login":
-		if cmd.Value == "disable" {
-			return exec.Command(filepath.Join(h.dir, "MacOS/Grok T3 Bridge"), "disable").Start()
+		if cmd.Value != "enable" && cmd.Value != "disable" {
+			return errors.New("未知登录项操作")
 		}
-		result := h.system("enable")
-		h.mu.Lock()
-		h.login = result
-		h.mu.Unlock()
+		// 交给独立启动器完成托管切换，避免注销时杀死负责后续启动的进程。
+		if !confirm("切换登录项将短暂重启菜单栏服务。已登记的任务会自动核对，是否继续？") {
+			return nil
+		}
+		if err := exec.Command("/usr/bin/open", "-n", filepath.Dir(h.dir), "--args", cmd.Value, strconv.Itoa(os.Getpid())).Run(); err != nil {
+			return errors.New("无法启动登录项管理程序")
+		}
+		time.AfterFunc(350*time.Millisecond, func() { application.InvokeAsync(func() { h.app.Quit() }) })
 		return nil
 	case "copy":
 		text := filepath.Join(h.dir, "MacOS/grok-t3-mcp")
@@ -106,8 +127,10 @@ func (h *host) action(cmd command) error {
 		h.engine.SetRoute(h.route)
 		h.routeCode = ""
 		return h.engine.Configure(func(c *tasks.Config) error { c.Route = h.route.ID; c.QueryOnly = false; return nil })
-	case "replay":
-		return h.engine.Replay(cmd.Value)
+	case "recheck":
+		return h.engine.Recheck(cmd.Value)
+	case "replay", "withdraw", "project", "clean", "forget", "open":
+		return h.manage(cmd)
 	case "model", "pause", "quiet", "summary", "enabled", "query", "confirm":
 		s, err := h.engine.Status()
 		if err != nil {

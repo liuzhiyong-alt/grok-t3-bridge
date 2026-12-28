@@ -1,71 +1,31 @@
 <!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Grok T3 Bridge</title>
-<style>
-:root{color-scheme:light dark;--bg:light-dark(#f8f9fa,#18191b);--paper:light-dark(#fff,#222427);--side:light-dark(#edf0f3,#202124);--ink:light-dark(#192531,#eee);--muted:light-dark(#627182,#a4afbd);--rule:light-dark(#dfe5ea,#393d43);--green:light-dark(#086b58,#77ddc3);--wash:light-dark(#dbefe9,#193c36)}
-*{box-sizing:border-box}body{margin:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:var(--bg);color:var(--ink);line-height:1.58}aside{position:fixed;inset:0 auto 0 0;width:204px;background:var(--side);border-right:1px solid var(--rule);padding:30px 16px;display:flex;flex-direction:column;gap:7px}strong{font-weight:620}aside strong{font-size:16px;margin:0 8px 30px;display:flex;align-items:center;gap:10px}svg{color:var(--green)}main{margin-left:204px;padding:36px clamp(22px,4vw,52px) 60px;max-width:1160px}h1{font-size:26px;letter-spacing:-.6px;margin:4px 0}h2{font-size:16px;margin:24px 0 10px}small,p{color:var(--muted);margin:5px 0;font-size:13px}button,select,input{font:inherit;color:inherit;max-width:100%;padding:7px 12px;border-radius:8px;border:1px solid var(--rule);background:var(--paper)}button{cursor:pointer;font-weight:500;white-space:nowrap}button:hover{border-color:var(--green);color:var(--green)}aside button{text-align:left;background:transparent;border-color:transparent;padding:10px 13px}aside .selected,.pill{background:var(--wash);color:var(--green)}button.primary{background:#116b59;color:white;border-color:transparent}section{border-radius:14px;background:var(--paper);border:1px solid var(--rule);margin-top:15px;overflow:hidden}.row{padding:17px 20px;border-top:1px solid var(--rule);display:flex;align-items:center;justify-content:space-between;gap:14px;overflow-wrap:anywhere}.row:first-child{border:0}.row>div{min-width:0}.row p:last-child{margin-bottom:0}.pill{font-size:12px;padding:3px 9px;border-radius:20px;white-space:nowrap}.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}code{font:12px ui-monospace,monospace;color:var(--muted)}#health{margin-top:auto;padding:8px}#toast{position:fixed;bottom:16px;right:24px;max-width:550px;background:var(--ink);color:var(--paper);padding:10px 18px;border-radius:10px}#toast:empty{display:none}.blank{padding:58px 28px;text-align:center}summary{cursor:pointer}select{width:100%;margin-top:12px}td{vertical-align:top}details{width:100%}.bad{color:light-dark(#964222,#ffb795)}
-</style>
-<aside><strong><svg width="31" height="31" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M2 22h28M4 21a12 12 0 0 1 24 0M8 15v11m16-11v11"/></svg>Grok T3</strong>
-<button data-page="tasks">任务中心</button><button data-page="setup">连接与设置</button><button data-page="delivery">通知记录</button><button data-page="diagnose">运行诊断</button><div id="health"></div></aside>
-<main id="main">正在读取本机状态…</main><div role="status" id="toast"></div>
-<script>
-const $=id=>document.getElementById(id)
-let page='',data,last='',timer,working=false
-const labels={running:'执行中',queued:'已登记',dispatching:'派发中',waiting:'等你处理',completed:'已结束',review:'待核对',failed:'失败',uncertain:'正在核对',cancelled:'已取消',interrupted:'中断',pending:'等待发送',sending:'发送中',blocked:'发送受阻',accepted:'已受理',unknown:'投递未知',retry:'延后重试',withdrawn:'已撤销',enabled:'已启用',disabled:'仅本次运行',approval:'等待系统批准',unavailable:'登录项未注册'}
-const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
-const btn=(a,label,v='',cls='')=>'<button class="'+cls+'" data-action="'+a+'" data-value="'+esc(v)+'">'+esc(label)+'</button>'
-const row=(title,desc,action='')=>'<div class="row"><div><strong>'+esc(title)+'</strong><p>'+esc(desc)+'</p></div>'+action+'</div>'
-const tag=s=>'<span class="pill">'+esc(labels[s]||s)+'</span>'
-const group=s=>'<section>'+s+'</section>'
-const date=n=>n?new Date(n*1000).toLocaleString('zh-CN'):'未知'
-const intro=(title,desc)=>'<h1>'+title+'</h1><p>'+esc(desc)+'</p>'
-// 提示只显示本机经过裁剪的状态。
-function toast(s){$('toast').textContent=s;clearTimeout(timer);timer=setTimeout(()=>$('toast').textContent='',5000)}
-// 连接向导按真实状态呈现可恢复的步骤。
-function setup(s,c){
- const models=(s.Models||[]).map((m,i)=>'<option value="'+i+'" '+(m.model===c.Model.model&&m.instanceId===c.Model.instanceId?'selected':'')+'>'+esc(m.instanceId+'  /  '+m.model)+'</option>').join('')
- return intro('连接与设置','按顺序完成首次连接。授权和通知密钥保存在这台 Mac 的钥匙串。')+
- group(row('01　登录时启动',labels[data.login]||'尚未配置',btn('login',data.login==='enabled'?'关闭自启':'启用自启',data.login==='enabled'?'disable':'enable'))+
- row('02　授权 T3 Code',data.message||s.Issue||'事件监听已连接，请选择默认模型。',btn('authorize',data.checking?'等待授权…':s.Models?'重新授权':'连接 T3','','primary'))+
- (models?'<div class="row"><div style="width:100%">默认模型<select id="model"><option value="">选择模型…</option>'+models+'</select></div></div>':'')+
- '<div class="row"><div><strong>03　Grok 本机连接器</strong><p>在 Grok Bot 的「连接应用」添加自定义连接器，选择「命令 → 这台电脑」。粘贴下方路径，参数留空。在普通聊天调用 bridge_ping 并核对返回码。</p><code>'+esc(data.command)+'</code><div class="actions">'+btn('copy','复制命令')+btn('copy','复制 Skill','skill')+(s.Probe?btn('confirm','确认 '+s.Probe,s.Probe):'')+(c.Probe?tag('已验证'):'')+'</div></div></div>'+
- '<div class="row"><div><strong>04　结果通知</strong><p>将例程指令发送给个人 Bot。在例程详情复制地址和密钥，依次粘贴到安全输入框。收到测试消息后输入校验码。</p><div class="actions">'+btn('copy','复制例程指令','routine')+btn('route',c.Route?'更换并验证':'配置并试发')+'<input id="verify" placeholder="聊天校验码" size="10" maxlength="8">'+btn('verify','验证')+(c.Route?tag('已验证'):'')+'</div></div></div>'+
- row('05　允许派单',c.Enabled?'已启用。请保留 Grok 每次调用确认。':'默认关闭，开启后可发起受监督的 Scratch 任务。',btn('enabled',c.Enabled?'关闭':'启用派单','','primary')))+
- '<h2>隐私与投递</h2>'+group(row('仅查询模式','不发送通知，新任务以后也不会补发。',btn('query',c.QueryOnly?'已开启':'已关闭'))+row('允许简短结论','仅对新 Scratch 任务发送筛选过的标题和公开摘要。',btn('summary',c.Summary?'已开启':'已关闭'))+row('暂停通知','保留待发队列，恢复后继续。',btn('quiet',c.Quiet?'恢复通知':'暂停通知')))
-}
-// 任务和通知分别渲染，避免把 HTTP 受理显示成消息已读。
-function render(){
- const s=data.state,c=s.Config,jobs=(s.Jobs||[]).slice().reverse(),notices=(s.Notices||[]).slice().reverse()
- if(!page)page=c.Enabled?'tasks':'setup'
- document.querySelectorAll('[data-page]').forEach(b=>b.className=b.dataset.page===page?'selected':'')
- $('health').innerHTML='<strong style="margin:0;font-size:13px">'+(s.Streams===3?'●  T3 已连接':'○  等待连接')+'</strong><small>Bridge 0.1.0 · 本机</small>'
- let html=''
- if(page==='setup')html=setup(s,c)
- if(page==='tasks')html=intro('任务中心','按任务和轮次核对结果。需要审批时请在 T3 Code 中处理。')+
- '<div class="actions">'+btn('pause',c.Pause?'恢复新派单':'暂停新派单')+tag(c.Enabled?'已开放':'未开放')+'</div>'+
- group(jobs.map(j=>'<div class="row"><details><summary>'+esc(j.Title)+'　'+tag(j.State)+'　<code>'+esc(j.Ref)+' · 第 '+j.Revision+' 轮</code></summary><p>'+esc(j.Error||j.Summary||'完整内容请在 T3 查看')+'</p><code>'+esc(j.Binding.ThreadID)+'<br>'+esc(j.Binding.RunID)+'</code><p>'+date(j.Updated)+'</p></details></div>').join('')||'<div class="blank"><strong>尚未收到任务</strong><p>连接完成后，在 Grok Bot 中说「交给 T3 帮我分析…」。</p></div>')
- if(page==='delivery')html=intro('通知记录','已受理仅表示 Webhook 收到请求。补发会再次唤醒例程，不会重跑任务。')+group(notices.map(n=>row(n.Notice.task_ref+' · 第 '+n.Notice.revision+' 轮　'+(labels[n.State]||n.State),'尝试 '+n.Attempts+' 次　'+(n.Notice.summary||labels[n.Notice.kind]||''),['unknown','accepted','blocked'].includes(n.State)?btn('replay','补发',n.Notice.delivery_id):'')).join('')||row('暂无通知','验证消息不计入任务通知。'))
- if(page==='diagnose')html=intro('运行诊断','只显示连接信息，不显示密钥。')+group(row('T3 事件流',s.Issue||'监听正常',tag(s.Streams+' / 3'))+row('授权到期',date(s.Expires))+row('连接器',data.command)+row('上次探测',s.Probe||c.Probe||'等待首次调用')+row('通知路由',c.Route?'已验证':'尚未验证')+row('本机存储','SQLite · 钥匙串保护 · 仅当前用户'))+group(row('停用指引','先暂停派单，核对任务和积压。在 Grok 暂停例程、移除连接器和 Skill，在 T3 撤销授权。在设置中关闭登录自启，再退出应用。'))
- $('main').innerHTML=html
-}
-// 窗口只通过内嵌资源处理器操作后台。
-async function call(Action='status',Value='',Model){
- if(working)return;working=true
- try{
- const r=await fetch('/api',{method:'POST',headers:{'X-Bridge':'local','Content-Type':'application/json'},body:JSON.stringify({Action,Value,Model})})
- const raw=await r.text();if(!r.ok)throw Error(raw)
- if(raw!==last||Action!=='status'){data=JSON.parse(raw);last=raw;render()}
- if(Action==='copy')toast('已复制到剪贴板')
- if(Action==='route')toast('已提交测试消息，请在目标聊天核对')
- }catch(e){toast(e.message)}finally{working=false}
-}
-document.addEventListener('click',ev=>{
- const b=ev.target.closest('button');if(!b)return
- if(b.dataset.page){page=b.dataset.page;render();scrollTo(0,0);return}
- const a=b.dataset.action;let v=b.dataset.value
- if(a==='verify'){v=$('verify').value.trim();if(!v)return}
- if(a==='replay'&&!confirm('可能出现重复通知并消耗额度，继续补发？'))return
- call(a,v)
-})
-document.addEventListener('change',ev=>{if(ev.target.id==='model'&&ev.target.value!=='')call('model','',data.state.Models[Number(ev.target.value)])})
-call();setInterval(()=>{if(!document.hidden&&document.activeElement?.tagName!=='SELECT')call()},2500)
-</script></html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width"
+  /><title>Grok T3 Bridge</title>
+  <link rel="stylesheet" href="/style.css" />
+  <aside>
+    <strong
+      ><svg
+        width="31"
+        height="31"
+        viewBox="0 0 32 32"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2.6"
+        stroke-linecap="round"
+      >
+        <path d="M2 22h28M4 21a12 12 0 0 1 24 0M8 15v11m16-11v11" /></svg
+      >Grok T3</strong
+    >
+    <button data-page="tasks">任务中心</button
+    ><button data-page="setup">连接与设置</button
+    ><button data-page="delivery">通知记录</button
+    ><button data-page="diagnose">运行诊断</button>
+    <div id="health"></div>
+  </aside>
+  <main id="main">正在读取本机状态…</main>
+  <div role="status" id="toast"></div>
+  <script src="/ui.js"></script>
+</html>
