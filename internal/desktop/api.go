@@ -6,20 +6,18 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/liuzhiyong-alt/grok-t3-bridge/bot"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/tasks"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/vault"
 	"github.com/wailsapp/wails/v3/pkg/application"
-	"net/http"
-
-	"github.com/liuzhiyong-alt/grok-t3-bridge/bot"
-	"runtime"
-
-	"slices"
-
-	"strings"
-	"time"
 )
 
 //go:embed index.html
@@ -32,8 +30,8 @@ var script []byte
 var styles []byte
 
 type command struct {
-	Action, Value string
-	Model         t3.Model
+	Action, Value      string
+	CodeRoot, WorkRoot string
 }
 
 // ServeHTTP 仅由内嵌资源处理器调用，管理动作必须由同源页面发起。
@@ -76,10 +74,14 @@ func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"state": state, "login": h.login, "message": h.notice, "command": h.connector(), "checking": h.pending.Load(), "windows": runtime.GOOS == "windows", "update": h.updates.Status()})
+	json.NewEncoder(w).Encode(map[string]any{
+		"state": state, "login": h.login, "message": h.notice, "command": h.connector(),
+		"checking": h.pending.Load(), "windows": runtime.GOOS == "windows",
+		"update": h.updates.Status(), "updateBlocked": updateBlockReason(state),
+	})
 }
 
-// action 只允许固定管理操作。模型、授权以及回调路由不能通过 MCP 修改。
+// action 只接受管理窗口提供的固定操作。
 func (h *host) action(cmd command) error {
 	switch cmd.Action {
 	case "update":
@@ -124,43 +126,41 @@ func (h *host) action(cmd command) error {
 		return h.engine.Configure(func(c *tasks.Config) error { c.Route = h.route.ID; c.QueryOnly = false; return nil })
 	case "recheck":
 		return h.engine.Recheck(cmd.Value)
-	case "replay", "withdraw", "project", "clean", "forget", "open":
+	case "replay", "withdraw", "clean", "forget", "open":
 		return h.manage(cmd)
-	case "model", "pause", "quiet", "summary", "enabled", "query", "confirm":
-		s, err := h.engine.Status()
-		if err != nil {
-			return err
-		}
+	case "roots":
+		return h.saveRoots(cmd.CodeRoot, cmd.WorkRoot)
+	case "pause", "quiet", "summary":
 		return h.engine.Configure(func(c *tasks.Config) error {
 			switch cmd.Action {
-			case "model":
-				if !slices.Contains(s.Models, cmd.Model) {
-					return errors.New("模型不可用")
-				}
-				c.Model = cmd.Model
-			case "confirm":
-				if cmd.Value == "" || cmd.Value != s.Probe {
-					return errors.New("连接校验码不匹配")
-				}
-				c.Probe = cmd.Value
-			case "enabled":
-				if !c.Enabled && (c.Probe == "" || c.Model.Model == "" || c.Route == "" && !c.QueryOnly) {
-					return errors.New("请选模型、核验连接器并验证通知或选择仅查询")
-				}
-				c.Enabled = !c.Enabled
 			case "pause":
 				c.Pause = !c.Pause
 			case "quiet":
-				c.Quiet = !c.Quiet
+				// 旧的仅查询配置可从同一个通知开关恢复。
+				c.Quiet = !(c.Quiet || c.QueryOnly)
+				c.QueryOnly = false
 			case "summary":
 				c.Summary = !c.Summary
-			case "query":
-				c.QueryOnly = !c.QueryOnly
 			}
 			return nil
 		})
 	}
 	return errors.New("不支持该操作")
+}
+
+// saveRoots 一次保存两个目录。留空由任务引擎恢复默认路径。
+func (h *host) saveRoots(codeRoot, workRoot string) error {
+	codeRoot, workRoot = strings.TrimSpace(codeRoot), strings.TrimSpace(workRoot)
+	if codeRoot != "" && !filepath.IsAbs(codeRoot) {
+		return errors.New("仓库来源目录须为绝对路径，留空使用默认目录")
+	}
+	if workRoot != "" && !filepath.IsAbs(workRoot) {
+		return errors.New("需求工作区根目录须为绝对路径，留空使用默认目录")
+	}
+	return h.engine.Configure(func(c *tasks.Config) error {
+		c.CodeRoot, c.WorkRoot = codeRoot, workRoot
+		return nil
+	})
 }
 
 // authorize 在系统浏览器授权，完成后直接写入钥匙串。

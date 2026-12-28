@@ -82,7 +82,7 @@ button {
   font-weight: 500;
   white-space: nowrap;
 }
-button:hover {
+button:not(:disabled):hover {
   border-color: var(--green);
   color: var(--green);
 }
@@ -169,10 +169,6 @@ code {
 summary {
   cursor: pointer;
 }
-select {
-  width: 100%;
-  margin-top: 12px;
-}
 td {
   vertical-align: top;
 }
@@ -192,26 +188,37 @@ details {
 #search {
   flex: 1;
 }
-.project {
+.roots {
   width: 100%;
 }
-.project input {
-  flex: 1;
-  min-width: 180px;
+.root-fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 16px;
 }
-.proof {
+.task-group {
   display: flex;
-  gap: 12px;
   align-items: center;
   justify-content: space-between;
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid var(--rule);
+  gap: 12px;
+  padding: 14px 20px;
+  overflow-wrap: anywhere;
 }
-.proof code {
-  font-size: 16px;
-  font-weight: 600;
-  letter-spacing: .13em;
-  margin-left: 6px;
-  color: var(--green);
+.task-group h2 {
+  margin: 0;
+}
+.task-meta {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  margin: 4px 0 0 16px;
+}
+.task-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex-shrink: 0;
+  max-width: 46%;
+  gap: 6px;
 }

@@ -4,13 +4,9 @@ package desktop
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/gateway"
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/tasks"
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/update"
-	"github.com/wailsapp/wails/v3/pkg/application"
-	"github.com/wailsapp/wails/v3/pkg/events"
 	"image"
 	"image/color"
 	"image/png"
@@ -21,6 +17,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/gateway"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/tasks"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/update"
+	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
 )
 
 type host struct {
@@ -72,7 +76,7 @@ func Run(ctx context.Context, e *tasks.Engine) error {
 			h.show()
 		}
 	})
-	if err := gateway.Serve(ctx, h.call); err != nil {
+	if err := gateway.Serve(ctx, h.show, h.call, h.native); err != nil {
 		return err
 	}
 	return h.app.Run()
@@ -83,12 +87,8 @@ func (h *host) show() {
 	application.InvokeAsync(func() { h.closing.Store(false); h.window.Show().Focus() })
 }
 
-// call 将本机请求分配给受限工具，控制动作只有唤起。
+// call 将 Bridge 自有工具交给任务引擎。
 func (h *host) call(c gateway.Call) gateway.Reply {
-	if c.Name == "show" {
-		h.show()
-		return gateway.Reply{Value: true}
-	}
 	// 安装时不允许新任务在排空检查后进入。
 	h.gate.RLock()
 	defer h.gate.RUnlock()
@@ -104,6 +104,31 @@ func (h *host) call(c gateway.Call) gateway.Reply {
 		return gateway.Reply{Error: err.Error()}
 	}
 	return gateway.Reply{Value: out}
+}
+
+// native 转发原生方法，并分别传回上游 JSON-RPC 错误、通知和结果。
+func (h *host) native(ctx context.Context, method string, params json.RawMessage) gateway.Reply {
+	if method == "tools/call" {
+		// 安装排空检查必须等到已进入的工具调用和跟踪登记结束。
+		if !h.gate.TryRLock() {
+			return gateway.Reply{Error: "正在安装更新，请稍后再试"}
+		}
+		defer h.gate.RUnlock()
+		if h.installing {
+			return gateway.Reply{Error: "正在安装更新，请稍后再试"}
+		}
+	}
+	notifyCtx := t3.WithNativeNotifications(ctx, func(raw json.RawMessage) error { return gateway.Notify(ctx, raw) })
+	result, err := h.engine.Native(notifyCtx, method, params)
+	var rpcErr *t3.RPCError
+	switch {
+	case errors.As(err, &rpcErr):
+		return gateway.Reply{RPCError: rpcErr.Raw}
+	case err != nil:
+		return gateway.Reply{Error: err.Error()}
+	default:
+		return gateway.Reply{Result: result}
+	}
 }
 
 // icon 绘制适配深浅色的桥形模板图标。
@@ -168,11 +193,16 @@ func (h *host) tray() {
 						switch j.State {
 						case "waiting", "review", "uncertain":
 							pending++
-						case "running", "queued", "dispatching":
+						case "running", "queued", "preparing", "dispatching":
 							running++
 						}
 					}
-					label := fmt.Sprintf("T3 事件流  %d / 3", s.Streams)
+					label := "T3 已连接"
+					if !s.Connected {
+						label = "T3 未连接"
+					} else if s.Streams < 3 {
+						label = "T3 已连接 · 定时核对中"
+					}
 					if u := h.updates.Status(); u.NewVersion != "" && !u.Dismissed {
 						label += " · 可更新至 " + u.NewVersion
 					}
@@ -207,7 +237,7 @@ func (h *host) quit() {
 	active := 0
 	for _, j := range s.Jobs {
 		switch j.State {
-		case "queued", "running", "dispatching", "uncertain", "waiting":
+		case "queued", "preparing", "running", "dispatching", "uncertain", "waiting":
 			active++
 		}
 	}

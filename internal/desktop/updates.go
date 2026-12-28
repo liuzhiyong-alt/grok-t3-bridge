@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/gateway"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/tasks"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/update"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/version"
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -63,16 +64,8 @@ func (h *host) installUpdate() error {
 	if err != nil {
 		return err
 	}
-	for _, j := range s.Jobs {
-		switch j.State {
-		case "queued", "dispatching", "running", "waiting", "uncertain":
-			return errors.New("有任务正在处理，请稍后安装")
-		}
-	}
-	for _, n := range s.Notices {
-		if n.State == "sending" {
-			return errors.New("通知正在发送，请稍后安装")
-		}
+	if reason := updateBlockReason(s); reason != "" {
+		return errors.New(reason)
 	}
 	if err = h.updates.ApplyApproved(h.ctx, candidate, h.restart); err != nil && h.updates.Status().State != "installed" {
 		return err
@@ -80,4 +73,22 @@ func (h *host) installUpdate() error {
 	h.installing = true
 	time.AfterFunc(350*time.Millisecond, func() { application.InvokeAsync(func() { h.app.Quit() }) })
 	return nil
+}
+
+// updateBlockReason 共用窗口提示和安装前检查，避免中断仍在落盘的工作区操作。
+func updateBlockReason(s tasks.Status) string {
+	for _, j := range s.Jobs {
+		switch j.State {
+		case "preparing":
+			return "有任务正在准备工作区，请稍后安装"
+		case "queued", "dispatching", "running", "waiting", "uncertain":
+			return "有任务正在处理，请稍后安装"
+		}
+	}
+	for _, n := range s.Notices {
+		if n.State == "sending" {
+			return "通知正在发送，请稍后安装"
+		}
+	}
+	return ""
 }

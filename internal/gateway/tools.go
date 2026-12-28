@@ -1,0 +1,32 @@
+package gateway
+
+// tools 描述 Bridge 额外提供的任务与需求操作，T3 工具由上游发现。
+func tools() []obj {
+	s := obj{"type": "string", "minLength": 1}
+	i := obj{"type": "integer", "minimum": 1}
+	tool := func(name, desc string, properties obj, req ...string) obj {
+		schema := obj{"type": "object", "properties": properties, "additionalProperties": false}
+		if len(req) > 0 {
+			schema["required"] = req
+		}
+		return obj{"name": name, "description": desc, "inputSchema": schema}
+	}
+	target := obj{"type": "object", "properties": obj{"project_alias": s, "intent": s}, "additionalProperties": false}
+	workspace := obj{"type": "object", "properties": obj{
+		"name": s, "branch": s, "base": s, "repositories": obj{"type": "array", "items": s},
+	}, "required": []string{"name"}, "additionalProperties": false}
+	model := obj{"type": "object", "properties": obj{"instanceId": s, "model": s}, "required": []string{"instanceId", "model"}, "additionalProperties": false}
+	return []obj{
+		tool("bridge_ping", "检查本机 Bridge，返回连接校验码。", obj{}),
+		tool("task_submit", "异步派单并返回回执。默认 Scratch，已有项目用 project_id，新需求用 workspace。新会话默认 full-access。没有默认模型时传 model。重试复用 request_id。", obj{
+			"request_id": s, "title": s, "message": s, "target": target, "project_id": s,
+			"workspace": workspace, "model": model, "runtime_mode": s,
+		}, "request_id", "title", "message"),
+		tool("task_list", "按新到旧列出跟踪任务，可按项目或会话过滤。", obj{"project_id": s, "thread_id": s, "offset": obj{"type": "integer", "minimum": 0}, "limit": i}),
+		tool("task_get", "查询任务轮次、原会话和回报状态。", obj{"task_ref": s, "revision": i}, "task_ref"),
+		tool("task_followup", "在原会话补充或继续。使用最新 revision 和新请求号，重试复用同一编号。", obj{"request_id": s, "task_ref": s, "message": s, "expected_revision": i}, "request_id", "task_ref", "message", "expected_revision"),
+		tool("task_track", "跟踪已有 T3 会话的指定轮次，默认最新轮次。通过 Bridge 原生启动和发送消息时已自动跟踪。", obj{"thread_id": s, "run_id": s, "environment_id": s, "title": s}, "thread_id"),
+		tool("workspace_prepare", "异步准备需求目录、各仓 worktree 和 T3 项目。新需求提供 repositories，已有需求可按名称复用或补仓。", obj{"workspace": workspace, "request_id": s}, "workspace", "request_id"),
+		tool("workspace_list", "列出已准备的需求、目录、分支和 T3 项目。", obj{}),
+	}
+}

@@ -11,68 +11,28 @@ import (
 	"time"
 )
 
-// Probe 检查服务身份、事件与工具，并返回真实提供方可选的模型。
-func (c *Client) Probe(ctx context.Context) ([]Model, error) {
+// Probe 检查协议与服务身份，模型选择由当前调用方交给 T3。
+func (c *Client) Probe(ctx context.Context) error {
 	var info struct {
 		Meta struct {
 			ServerInfo struct{ Name string } `json:"io.modelcontextprotocol/serverInfo"`
 		} `json:"_meta"`
 		SupportedVersions []string
-		Capabilities      struct{ Extensions map[string]any }
 	}
 	if err := c.call(ctx, "server/discover", object{}, &info); err != nil {
-		return nil, err
+		return err
 	}
 	if !slices.Contains(info.SupportedVersions, protocol) {
-		return nil, errors.New("T3 不支持当前事件协议")
+		return errors.New("T3 不支持当前事件协议")
 	}
-	if _, ok := info.Capabilities.Extensions["io.modelcontextprotocol/events"]; !ok || info.Meta.ServerInfo.Name != "T3 Code" {
-		return nil, fmt.Errorf("T3 事件扩展不可用（服务 %q）", info.Meta.ServerInfo.Name)
+	if info.Meta.ServerInfo.Name != "T3 Code" {
+		return fmt.Errorf("未知 MCP 服务 %q", info.Meta.ServerInfo.Name)
 	}
-	for _, spec := range []struct {
-		kind  string
-		names []string
-	}{{"events", Events}, {"tools", []string{"t3_thread_launch", "t3_thread_send", "t3_thread_wait", "t3_thread_read", "t3_thread_list", "orchestrator_capabilities"}}} {
-		var page map[string]json.RawMessage
-		if err := c.call(ctx, spec.kind+"/list", object{}, &page); err != nil {
-			return nil, err
-		}
-		var entries []struct{ Name string }
-		if json.Unmarshal(page[spec.kind], &entries) != nil {
-			return nil, errors.New("无法读取 T3 能力清单")
-		}
-		seen := map[string]bool{}
-		for _, e := range entries {
-			seen[e.Name] = true
-		}
-		for _, name := range spec.names {
-			if !seen[name] {
-				return nil, fmt.Errorf("缺少 %s", name)
-			}
-		}
-	}
-	var data struct {
-		Providers []struct {
-			ProviderInstanceID string
-			Models             []struct{ ID string }
-		}
-	}
-	if err := c.tool(ctx, "orchestrator_capabilities", object{}, &data); err != nil {
-		return nil, err
-	}
-	var models []Model
-	for _, p := range data.Providers {
-		for _, m := range p.Models {
-			if m.ID != "" && p.ProviderInstanceID != "" {
-				models = append(models, Model{p.ProviderInstanceID, m.ID})
-			}
-		}
-	}
-	if len(models) == 0 {
-		return nil, errors.New("没有可选模型")
-	}
-	return models, nil
+	return nil
 }
+
+// Valid 检查本机已知的授权期限，连接异常交给实际请求处理。
+func (c *Client) Valid() bool { return c.Expires == 0 || time.Now().Unix() < c.Expires }
 
 type Event struct {
 	Cursor, Name, EventID string

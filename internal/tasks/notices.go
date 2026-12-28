@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/store"
+	"strings"
 	"time"
 )
 
@@ -43,6 +44,8 @@ func enqueue(t *store.Tx, j Job) {
 	}
 	n := delivery.Notice{Schema: "bridge.notice.v1", ID: id, Ref: j.Ref, Revision: j.Revision, Kind: j.State}
 	if j.Allowed && config(t).Summary {
+		n.Link = j.Binding.Link
+		n.Workspace = delivery.Safe(j.Workspace.Name, 70)
 		n.Title = delivery.Safe(j.Title, 70)
 		n.Summary = j.Summary
 	}
@@ -72,7 +75,7 @@ func (e *Engine) take(route string, now int64) (delivery.Entry, bool) {
 	var item delivery.Entry
 	err := e.DB.Update(func(t *store.Tx) error {
 		c := config(t)
-		if route == "" || c.Route != route || c.Quiet || c.QueryOnly || !c.Enabled {
+		if route == "" || c.Route != route || c.Quiet || c.QueryOnly {
 			return nil
 		}
 		busy := map[string]bool{}
@@ -88,13 +91,18 @@ func (e *Engine) take(route string, now int64) (delivery.Entry, bool) {
 			if n.Due > now {
 				continue
 			}
-			j, ok := latest(t, ref)
-			if !ok || n.Route != route || j.State == "review" || j.Project != "" && j.Project != c.Project || n.Notice.Kind == "waiting" && (j.State != "waiting" || noticeID(j) != n.Notice.ID) {
+			// 同一会话可以多轮并行，按产生通知的操作核对，不能借用最新轮次的状态。
+			key, _, _ := strings.Cut(n.Notice.ID, "-")
+			var j Job
+			ok := t.Get("operations", key, &j) && j.Ref == ref && j.Revision == n.Notice.Revision
+			if !ok || n.Route != route || j.State == "review" || n.Notice.Kind == "waiting" && (j.State != "waiting" || noticeID(j) != n.Notice.ID) {
 				n.State = "withdrawn"
 				t.Put("outbox", n.Notice.ID, n)
 				continue
 			}
 			if !c.Summary || !j.Allowed {
+				n.Notice.Link = ""
+				n.Notice.Workspace = ""
 				n.Notice.Title = ""
 				n.Notice.Summary = ""
 			}

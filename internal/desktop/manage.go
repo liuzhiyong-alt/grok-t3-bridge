@@ -1,10 +1,8 @@
 package desktop
 
 import (
-	"context"
 	"errors"
 	"net/url"
-
 	"strings"
 	"time"
 
@@ -22,18 +20,11 @@ func confirm(label string) bool {
 	return yes
 }
 
-// manage 本地敏感操作不提供给外部 MCP。项目登记必须由用户在本机明确确认。
+// manage 将本地记录、投递和授权管理限制在桌面窗口内。
 func (h *host) manage(cmd command) error {
 	switch cmd.Action {
 	case "open":
 		return h.openThread(cmd.Value)
-	case "project":
-		if cmd.Value != "" && !confirm("确认该目录是你允许通过 Grok 派发开发任务的个人仓库？受监督模式仍允许提出文件变更。\n"+cmd.Value) {
-			return nil
-		}
-		ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
-		defer cancel()
-		return h.engine.Project(ctx, cmd.Value)
 	case "replay":
 		if !confirm("补发可能产生重复消息并消耗 Grok 额度，继续？") {
 			return nil
@@ -53,7 +44,10 @@ func (h *host) manage(cmd command) error {
 		if !confirm("停止接单、关闭外发并移除本机的 T3 和 Webhook 凭据？远端授权请另行撤销。") {
 			return nil
 		}
-		if err := h.engine.Configure(func(c *tasks.Config) error { *c = tasks.Config{}; return nil }); err != nil {
+		if err := h.engine.Configure(func(c *tasks.Config) error {
+			c.Pause, c.Route, c.Probe = true, "", ""
+			return nil
+		}); err != nil {
 			return err
 		}
 		h.engine.Connect(h.ctx, t3.Auth{})
@@ -84,12 +78,19 @@ func (h *host) openThread(key string) error {
 	return errors.New("没有可核验的原会话链接，请在 T3 按标题查找")
 }
 
-// threadURL 把 MCP 返回的会话引用转换为 系统注册的 T3 应用链接。
+// threadURL 把 MCP 返回的会话引用转换为系统注册的 T3 应用链接。
 // 只保留环境和会话两个精确路径段，不允许附带 prompt 或其他操作。
 func threadURL(b t3.Binding) (string, bool) {
 	raw := b.Link
+	if raw == "" && b.EnvironmentID != "" && b.ThreadID != "" {
+		// 原生回执可能只有环境和会话 ID，仍使用同一套精确路径校验。
+		raw = "t3code://threads/" + url.PathEscape(b.EnvironmentID) + "/" + url.PathEscape(b.ThreadID)
+	}
 	if i := strings.LastIndex(raw, "]("); i != -1 && strings.HasSuffix(raw, ")") {
 		raw = raw[i+2 : len(raw)-1]
+	}
+	if strings.HasPrefix(raw, "<") && strings.HasSuffix(raw, ">") {
+		raw = raw[1 : len(raw)-1]
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {

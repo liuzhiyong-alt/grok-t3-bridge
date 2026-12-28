@@ -27,6 +27,6 @@ case "$(go env GOOS)/$(go env GOARCH)" in
 esac
 # 从真实发布包启动 stdio 入口，核实版本注入和工具协商。
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' |
- "${command[@]}" | node -e '
+ HOME="$out" "${command[@]}" | node -e '
  const [init,list]=require("fs").readFileSync(0,"utf8").trim().split(/\r?\n/).map(JSON.parse.bind(JSON));
- if(init.result.serverInfo.version!==process.env.VERSION||list.result.tools.length!==5)process.exit(1)'
+ if(init.result.serverInfo.version!==process.env.VERSION||!["bridge_ping","task_submit","task_list","task_get","task_followup","task_track","workspace_prepare","workspace_list"].every(name=>list.result.tools.some(t=>t.name===name)))process.exit(1)'

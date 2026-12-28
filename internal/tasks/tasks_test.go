@@ -28,11 +28,11 @@ func testEngine(t *testing.T) (*Engine, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := t3.Model{InstanceID: "test", Model: "local"}
+
 	e.client = t3.New(t3.Auth{})
-	e.models = []t3.Model{m}
+	e.connected = true
 	e.streams = map[string]bool{"1": true, "2": true, "3": true}
-	if err = e.Configure(func(c *Config) error { c.Model = m; c.Enabled = true; c.Route = "test"; c.Summary = true; return nil }); err != nil {
+	if err = e.Configure(func(c *Config) error { c.Route = "test"; c.Summary = true; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	return e, path
@@ -68,7 +68,7 @@ func TestConcurrentRetry(t *testing.T) {
 	if _, err = e.Call("task_submit", Input{Request: "same", Title: "X", Message: "Y"}); err == nil {
 		t.Fatal("允许请求号冲突")
 	}
-	if _, ok := e.claim(nil, true, e.models); !ok {
+	if _, ok := e.claim(nil, true); !ok {
 		t.Fatal("未派发")
 	}
 	e.DB.Close()
@@ -88,7 +88,7 @@ func TestConcurrentRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	j, ok := next.claim(nil, true, e.models)
+	j, ok := next.claim(nil, true)
 	if !ok || j.State != "uncertain" {
 		t.Fatal("盲目重派")
 	}
@@ -116,6 +116,12 @@ func (f fixture) Recover(context.Context, string) (t3.Binding, error) {
 	return t3.Binding{}, errors.New("unknown")
 }
 
+// LookupBinding 保留测试轮次，模拟 T3 返回的模型信息。
+func (f fixture) LookupBinding(_ context.Context, b t3.Binding) (t3.Binding, error) {
+	b.ModelSelection = t3.Model{InstanceID: "test", Model: "default"}
+	return b, nil
+}
+
 // Resolve 为独立任务返回可检查的结果。
 func (f fixture) Resolve(_ context.Context, b t3.Binding) (t3.Result, error) {
 	return t3.Result{State: "completed", ResultRun: b.RunID, Text: "私有正文\n公开摘要：" + b.ThreadID[:8]}, nil
@@ -127,9 +133,9 @@ func TestParallel(t *testing.T) {
 	a, b := submit(t, e, "a"), submit(t, e, "b")
 	ctx := context.Background()
 	f := fixture{t, ""}
-	first, _ := e.claim(nil, true, e.models)
+	first, _ := e.claim(nil, true)
 	e.work(ctx, f, first)
-	second, _ := e.claim(map[string]bool{first.Key: true}, true, e.models)
+	second, _ := e.claim(map[string]bool{first.Key: true}, true)
 	e.work(ctx, f, second)
 	s, _ := e.Status()
 	if len(s.Jobs) != 2 {
@@ -153,7 +159,7 @@ func TestParallel(t *testing.T) {
 	if _, err := e.Call("task_followup", in); err == nil {
 		t.Fatal("错误的版本")
 	}
-	next, _ := e.claim(nil, true, e.models)
+	next, _ := e.claim(nil, true)
 	e.work(ctx, fixture{t, second.Key}, next)
 	s, _ = e.Status()
 	if len(s.Jobs) != 3 || s.Jobs[2].Revision != 2 || s.Jobs[2].Ref != b.Ref {
@@ -174,16 +180,16 @@ func TestParallel(t *testing.T) {
 	}
 }
 
-// TestInputs 审批提醒延迟、去重、解决后撤销。禁止非登记项目。
+// TestInputs 审批提醒延迟、去重、解决后撤销。识别无效的旧版别名。
 func TestInputs(t *testing.T) {
 	e, _ := testEngine(t)
 	input := Input{Request: "bad", Message: "x", Title: "x"}
 	input.Target.Alias = "other"
 	if _, err := e.Call("task_submit", input); err == nil {
-		t.Fatal("项目越权")
+		t.Fatal("未知别名被错误地当成 Scratch")
 	}
 	submit(t, e, "a")
-	j, _ := e.claim(nil, true, e.models)
+	j, _ := e.claim(nil, true)
 	err := e.DB.Update(func(tx *store.Tx) error {
 		for _, ts := range []int64{1, 3, 12, 15} {
 			apply(tx, &j, t3.Result{State: "waiting"}, ts)
@@ -205,7 +211,7 @@ func TestCleanup(t *testing.T) {
 	e, _ := testEngine(t)
 	submit(t, e, "new")
 	ctx := context.Background()
-	j, _ := e.claim(nil, true, e.models)
+	j, _ := e.claim(nil, true)
 	f := fixture{t, ""}
 	e.work(ctx, f, j)
 	s, _ := e.Status()
@@ -240,7 +246,7 @@ func TestCleanup(t *testing.T) {
 func TestEvents(t *testing.T) {
 	e, _ := testEngine(t)
 	submit(t, e, "events")
-	j, _ := e.claim(nil, true, e.models)
+	j, _ := e.claim(nil, true)
 	e.work(context.Background(), fixture{t, ""}, j)
 	event := t3.Event{Name: "thread.run_settled", EventID: "one", Cursor: "a"}
 	event.Data.ThreadID = "other"

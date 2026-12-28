@@ -6,7 +6,7 @@ import (
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/store"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
-	"slices"
+
 	"strings"
 	"time"
 )
@@ -27,7 +27,7 @@ func (e *Engine) Connect(ctx context.Context, a t3.Auth) {
 		e.cancel()
 	}
 	e.client = nil
-	e.models = nil
+	e.connected = false
 	e.streams = map[string]bool{}
 	e.issue = "等待授权"
 	if a.Token == "" {
@@ -40,7 +40,7 @@ func (e *Engine) Connect(ctx context.Context, a t3.Auth) {
 	e.wg.Go(func() {
 		for ctx.Err() == nil {
 			probe, stop := context.WithTimeout(ctx, 25*time.Second)
-			models, err := c.Probe(probe)
+			err := c.Probe(probe)
 			stop()
 			e.mu.Lock()
 			if e.client != c {
@@ -48,7 +48,7 @@ func (e *Engine) Connect(ctx context.Context, a t3.Auth) {
 				return
 			}
 			if err == nil {
-				e.models = models
+				e.connected = true
 				e.issue = ""
 				e.mu.Unlock()
 				break
@@ -184,17 +184,25 @@ func (e *Engine) Start(ctx context.Context) {
 			case <-e.wake:
 			case <-tick.C:
 			}
-			c, models, ready := e.clientState()
-			if c == nil || len(models) == 0 {
+			c, ready := e.clientState()
+			if !ready {
 				continue
 			}
-			for len(busy) < 2 {
-				j, ok := e.claim(busy, ready, models)
+			// 为普通派单和轮次核对保留请求槽，避免多个 Git 操作阻塞通知。
+			for len(busy) < cap(done) {
+				j, ok := e.claim(busy, ready)
 				if !ok {
 					break
 				}
 				busy[j.Key] = true
-				e.wg.Go(func() { e.work(ctx, c, j); done <- j.Key })
+				e.wg.Go(func() {
+					if j.State == "preparing" {
+						e.prepare(ctx, c, j)
+					} else {
+						e.work(ctx, c, j)
+					}
+					done <- j.Key
+				})
 			}
 		}
 	})
@@ -203,37 +211,42 @@ func (e *Engine) Start(ctx context.Context) {
 // Wait 等待在途本地事务收尾，调用前先取消宿主上下文。
 func (e *Engine) Wait() { e.wg.Wait() }
 
-// claim 首先恢复已有操作，最多同时运行两条主会话。
-func (e *Engine) claim(busy map[string]bool, ready bool, models []t3.Model) (Job, bool) {
+// claim 本机只限制同时进行的网络请求，已在 T3 执行的任务不占请求槽。
+func (e *Engine) claim(busy map[string]bool, ready bool) (Job, bool) {
 	var next Job
 	err := e.DB.Update(func(t *store.Tx) error {
 		c := config(t)
 		jobs := store.All[Job](t, "operations")
-		active := 0
+		preparing := map[string]bool{}
 		now := time.Now().Unix()
 		for _, j := range jobs {
 			switch j.State {
-			case "dispatching", "running", "waiting", "uncertain":
-				active++
+			case "preparing":
+				preparing[j.Workspace.Name] = true
+				continue
+			case "running", "waiting", "uncertain":
 			default:
 				continue
 			}
-			if !busy[j.Key] && j.Next <= now && j.State != "dispatching" {
+			if !busy[j.Key] && j.Next <= now {
 				next = j
 				return nil
 			}
 		}
-		if !ready || !c.Enabled || active >= 2 {
+		if !ready || c.Pause {
 			return nil
 		}
 		for _, j := range jobs {
 			if j.State != "queued" || busy[j.Key] {
 				continue
 			}
-			if !slices.Contains(models, j.Model) || j.Project != "" && c.Project != j.Project {
-				continue
-			}
 			j.State = "dispatching"
+			if j.Workspace.Name != "" && j.Project == "" {
+				if preparing[j.Workspace.Name] || len(preparing) >= 2 {
+					continue
+				}
+				j.State = "preparing"
+			}
 			j.Updated = now
 			t.Put("operations", j.Key, j)
 			next = j
@@ -247,6 +260,7 @@ func (e *Engine) claim(busy map[string]bool, ready bool, models []t3.Model) (Job
 type backend interface {
 	Dispatch(context.Context, t3.Request) (t3.Binding, error)
 	Recover(context.Context, string) (t3.Binding, error)
+	LookupBinding(context.Context, t3.Binding) (t3.Binding, error)
 	Resolve(context.Context, t3.Binding) (t3.Result, error)
 }
 
@@ -260,18 +274,32 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 	dispatch := j.State == "dispatching" || j.State == "uncertain"
 	switch j.State {
 	case "dispatching":
-		binding, err = c.Dispatch(ctx, t3.Request{Root: j.Root, Key: j.Key, Title: j.Title, Message: j.Message, Model: j.Model, Previous: j.Previous, Project: j.Project, Base: j.Base, Remote: j.Remote, Branch: "bridge/" + strings.ToLower(j.Ref)})
+		binding, err = c.Dispatch(ctx, t3.Request{FallbackModel: j.FallbackModel, Root: j.Root, RuntimeMode: j.RuntimeMode, Key: j.Key, Title: j.Title, Message: j.Message, Model: j.Model, Previous: j.Previous, Project: j.Project, Base: j.Base, Remote: j.Remote, Branch: "bridge/" + strings.ToLower(j.Ref)})
 	case "uncertain":
 		if j.Revision > 1 {
 			err = t3.ErrTaken
 		} else {
 			binding, err = c.Recover(ctx, j.Key)
-			if err == nil && (binding.ModelSelection != j.Model || j.Project != "" && j.Project != binding.ProjectID) {
+			if err == nil && (j.Model.Model != "" && binding.ModelSelection != j.Model || j.Project != "" && j.Project != binding.ProjectID) {
 				err = t3.ErrTaken
 			}
 		}
 	default:
-		r, err = c.Resolve(ctx, j.Binding)
+		if j.Binding.ProjectID == "" || j.Binding.ModelSelection.Model == "" {
+			var resolved t3.Binding
+			resolved, err = c.LookupBinding(ctx, j.Binding)
+			if err == nil {
+				j.Binding = resolved
+				// 原生发送回执有时只含线程和轮次，查询后补齐项目。
+				if j.Project == "" && !j.Scratch {
+					j.Project = resolved.ProjectID
+				}
+				j.Model = resolved.ModelSelection
+			}
+		}
+		if err == nil {
+			r, err = c.Resolve(ctx, j.Binding)
+		}
 	}
 	now := time.Now().Unix()
 	failure := e.DB.Update(func(t *store.Tx) error {
@@ -282,6 +310,9 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 		j.Updated = now
 		j.Error = ""
 		switch {
+		case dispatch && (errors.Is(err, t3.ErrDenied) || errors.Is(err, t3.ErrNoDefaultModel) || errors.Is(err, t3.ErrInvalidRequest)):
+			j.State, j.Error = "failed", err.Error()
+			enqueue(t, j)
 		case err != nil:
 			j.Checks++
 			j.Error = err.Error()
@@ -294,7 +325,18 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 				withdraw(t, j)
 			}
 		case dispatch:
+			// auto 补充可能沿用正在执行的轮次，只让一个版本负责回报。
+			if j.Previous.ThreadID != "" && binding.RunID == j.Previous.RunID {
+				mergeSteer(t, &j, binding)
+				return nil
+			}
 			j.Binding = binding
+			if binding.ModelSelection.Model != "" {
+				j.Model = binding.ModelSelection
+			}
+			if j.Project != "" && j.Workspace.Name == "" {
+				j.Workspace = workspaceForProject(t, j.Project)
+			}
 			j.State = "running"
 			j.Checks = 0
 			j.Next = 0
@@ -303,6 +345,9 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 			j.Next = now + 60
 			if live.Next == 0 {
 				j.Next = now + 15
+			}
+			if j.Project != "" && j.Workspace.Name == "" {
+				j.Workspace = workspaceForProject(t, j.Project)
 			}
 			apply(t, &j, r, now)
 		}

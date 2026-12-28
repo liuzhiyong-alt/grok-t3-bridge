@@ -12,6 +12,8 @@ import (
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/store"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/version"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -19,12 +21,18 @@ import (
 )
 
 type Config struct {
-	Model                                     t3.Model
-	Pause, Quiet, QueryOnly, Summary, Enabled bool
-	Route, Probe, Project, Base, Alias, Root  string
-	Remote                                    bool
+	Model                                    t3.Model // 保留旧版用户选定的模型，仅在 T3 没有默认模型时使用。
+	CodeRoot, WorkRoot                       string
+	Pause, Quiet, QueryOnly, Summary         bool
+	Route, Probe, Project, Base, Alias, Root string
+	Remote                                   bool
 }
 type Job struct {
+	FallbackModel                                                             t3.Model
+	Scratch                                                                   bool
+	Workspace                                                                 t3.Workspace
+	RuntimeMode                                                               string
+	PrepareOnly                                                               bool
 	Root                                                                      string
 	Key, Digest, Title, Message, Ref, State, ResultRun, Summary, Route, Error string
 	Revision, Checks                                                          int
@@ -36,19 +44,35 @@ type Job struct {
 	Remote                                                                    bool
 }
 type Input struct {
-	Request  string `json:"request_id"`
-	Title    string `json:"title"`
-	Message  string `json:"message"`
-	Ref      string `json:"task_ref"`
-	Expected int    `json:"expected_revision"`
-	Revision int    `json:"revision"`
-	Target   struct {
+	Workspace     *t3.Workspace `json:"workspace,omitempty"`
+	ProjectID     string        `json:"project_id,omitempty"`
+	ThreadID      string        `json:"thread_id,omitempty"`
+	RunID         string        `json:"run_id,omitempty"`
+	EnvironmentID string        `json:"environment_id,omitempty"`
+	Model         *t3.Model     `json:"model,omitempty"`
+	RuntimeMode   string        `json:"runtime_mode,omitempty"`
+	Offset        int           `json:"offset,omitempty"`
+	Limit         int           `json:"limit,omitempty"`
+	Request       string        `json:"request_id"`
+	Title         string        `json:"title"`
+	Message       string        `json:"message"`
+	Ref           string        `json:"task_ref"`
+	Expected      int           `json:"expected_revision"`
+	Revision      int           `json:"revision"`
+	Target        struct {
 		Alias  string `json:"project_alias"`
 		Intent string `json:"intent"`
 	} `json:"target"`
 	Profile string `json:"profile"`
 }
 type View struct {
+	Workspace    string `json:"workspace,omitempty"`
+	Project      string `json:"project_id,omitempty"`
+	Thread       string `json:"thread_id,omitempty"`
+	Environment  string `json:"environment_id,omitempty"`
+	Run          string `json:"run_id,omitempty"`
+	Link         string `json:"link,omitempty"`
+	Error        string `json:"error,omitempty"`
 	Ref          string `json:"task_ref"`
 	Revision     int    `json:"revision"`
 	State        string `json:"state"`
@@ -57,23 +81,24 @@ type View struct {
 	Notification string `json:"notification"`
 }
 type Engine struct {
-	DB       *store.DB
-	mu       sync.RWMutex
-	client   *t3.Client
-	models   []t3.Model
-	streams  map[string]bool
-	issue    string
-	route    delivery.Route
-	wake     chan struct{}
-	lastPing string
-	lastCall int64
-	beats    map[string]int64
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	DB        *store.DB
+	mu        sync.RWMutex
+	client    *t3.Client
+	connected bool
+	streams   map[string]bool
+	issue     string
+	route     delivery.Route
+	wake      chan struct{}
+	lastPing  string
+	lastCall  int64
+	beats     map[string]int64
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
 }
 type Status struct {
-	Config       Config
-	Models       []t3.Model
+	Connected bool
+	Config    Config
+
 	Streams      int
 	Issue, Probe string
 	Expires      int64
@@ -88,6 +113,10 @@ func New(db *store.DB) (*Engine, error) {
 	e := &Engine{DB: db, beats: map[string]int64{}, wake: make(chan struct{}, 1)}
 	err := db.Update(func(t *store.Tx) error {
 		for _, j := range store.All[Job](t, "operations") {
+			if j.State == "preparing" {
+				j.State = "queued"
+				t.Put("operations", j.Key, j)
+			}
 			if j.State == "dispatching" {
 				j.State = "uncertain"
 				j.Next = 0
@@ -109,8 +138,19 @@ func New(db *store.DB) (*Engine, error) {
 	return e, err
 }
 
-// config 读取当前策略快照，缺省禁止写入和外发。
-func config(t *store.Tx) Config { var c Config; t.Get("settings", "policy", &c); return c }
+// config 读取个人设置，空路径使用本机开发目录。
+func config(t *store.Tx) Config {
+	c := Config{Summary: true}
+	t.Get("settings", "policy", &c)
+	home, _ := os.UserHomeDir()
+	if c.CodeRoot == "" {
+		c.CodeRoot = filepath.Join(home, "develop", "code-space")
+	}
+	if c.WorkRoot == "" {
+		c.WorkRoot = filepath.Join(home, "develop", "workspaces")
+	}
+	return c
+}
 
 // Configure 在事务中调整本机策略，只允许管理窗口调用。
 func (e *Engine) Configure(change func(*Config) error) error {
@@ -124,11 +164,11 @@ func (e *Engine) Configure(change func(*Config) error) error {
 	})
 }
 
-// clientState 只共享不可变客户端及模型清单。
-func (e *Engine) clientState() (*t3.Client, []t3.Model, bool) {
+// clientState 读取当前连接，事件订阅中断时仍能派单。
+func (e *Engine) clientState() (*t3.Client, bool) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.client, e.models, e.client != nil && len(e.streams) == len(t3.Events)
+	return e.client, e.client != nil && e.client.Valid()
 }
 
 // Status 仅供本地桌面使用，正文、请求摘要和凭据不进界面。
@@ -138,9 +178,10 @@ func (e *Engine) Status() (Status, error) {
 	for n, tm := range e.beats {
 		beats[n] = tm
 	}
-	s := Status{LastCall: e.lastCall, Beats: beats, Models: e.models, Streams: len(e.streams), Issue: e.issue, Probe: e.lastPing}
+	s := Status{LastCall: e.lastCall, Beats: beats, Streams: len(e.streams), Issue: e.issue, Probe: e.lastPing}
 	if e.client != nil {
 		s.Expires = e.client.Expires
+		s.Connected = e.client.Valid() && e.connected
 	}
 	e.mu.RUnlock()
 	err := e.DB.Update(func(t *store.Tx) error {
@@ -158,12 +199,14 @@ func (e *Engine) Status() (Status, error) {
 
 // visible 按创建时与当前策略中更严格的权限裁剪。
 func visible(t *store.Tx, j Job, c Config) View {
-	v := View{Ref: j.Ref, Revision: j.Revision, State: j.State, Notification: "off"}
+	v := View{Workspace: j.Workspace.Name, Project: j.Project, Thread: j.Binding.ThreadID, Environment: j.Binding.EnvironmentID, Run: j.Binding.RunID, Link: j.Binding.Link, Error: j.Error, Title: j.Title, Ref: j.Ref, Revision: j.Revision, State: j.State, Notification: "off"}
 	if j.Route != "" && c.Route == j.Route && !c.QueryOnly {
 		v.Notification = "enabled"
+		if c.Quiet {
+			v.Notification = "paused"
+		}
 	}
 	if j.Allowed && c.Summary {
-		v.Title = delivery.Safe(j.Title, 70)
 		v.Summary = j.Summary
 	}
 	var n delivery.Entry
@@ -181,7 +224,7 @@ func latest(t *store.Tx, ref string) (Job, bool) {
 	return j, ok
 }
 
-// Call 为受限工具提供唯一入口，禁止枚举或操作未登记会话。
+// Call 处理 Bridge 自有任务，T3 原生调用走 Native。
 func (e *Engine) Call(method string, in Input) (any, error) {
 	e.mu.Lock()
 	e.lastCall = time.Now().Unix()
@@ -193,20 +236,23 @@ func (e *Engine) Call(method string, in Input) (any, error) {
 		e.mu.Unlock()
 		return map[string]string{"version": version.Current, "verification": code}, nil
 	}
-	_, models, ready := e.clientState()
+	if method == "task_track" {
+		return e.trackExisting(in)
+	}
+	_, ready := e.clientState()
 	var output any
 	err := e.DB.Update(func(t *store.Tx) error {
 		c := config(t)
-		if !c.Enabled {
-			return errors.New("请先在 Bridge 确认连接并开放派单")
-		}
 		switch method {
+		case "workspace_list":
+			output = store.All[t3.Workspace](t, "workspaces")
+			return nil
 		case "task_list", "task_get":
 			list := []View{}
 			jobs := store.All[Job](t, "operations")
 			slices.Reverse(jobs)
 			for _, j := range jobs {
-				if j.Project != "" && j.Project != c.Project {
+				if in.ProjectID != "" && j.Project != in.ProjectID || in.ThreadID != "" && j.Binding.ThreadID != in.ThreadID {
 					continue
 				}
 				if method == "task_get" {
@@ -217,9 +263,13 @@ func (e *Engine) Call(method string, in Input) (any, error) {
 					continue
 				}
 				if current, _ := latest(t, j.Ref); current.Key == j.Key {
+					if in.Offset > 0 {
+						in.Offset--
+						continue
+					}
 					list = append(list, visible(t, j, c))
 				}
-				if len(list) >= 50 {
+				if in.Limit > 0 && len(list) >= in.Limit {
 					break
 				}
 			}
@@ -228,8 +278,8 @@ func (e *Engine) Call(method string, in Input) (any, error) {
 			}
 			output = list
 			return nil
-		case "task_submit", "task_followup":
-			j, err := register(t, c, method, in, models, ready)
+		case "task_submit", "task_followup", "workspace_prepare":
+			j, err := register(t, c, method, in, ready)
 			if err != nil {
 				return err
 			}
@@ -244,80 +294,99 @@ func (e *Engine) Call(method string, in Input) (any, error) {
 }
 
 // register 原子去重、检查任务版本并预留一条可恢复操作。
-func register(t *store.Tx, c Config, method string, in Input, models []t3.Model, ready bool) (Job, error) {
+func register(t *store.Tx, c Config, method string, in Input, ready bool) (Job, error) {
 	var j Job
-	if strings.TrimSpace(in.Request) == "" || len(in.Request) > 160 || strings.TrimSpace(in.Message) == "" || len(in.Message) > 32000 {
+	if strings.TrimSpace(in.Request) == "" || method != "workspace_prepare" && strings.TrimSpace(in.Message) == "" {
 		return j, errors.New("INVALID_REQUEST")
 	}
 	data, _ := json.Marshal(in)
 	digest := fmt.Sprintf("%x", sha256.Sum256(append([]byte(method), data...)))
 	id := fmt.Sprintf("%x", sha256.Sum256([]byte(in.Request)))
 	var key string
+	var failed Job
 	if t.Get("requests", id, &key) {
 		if !t.Get("operations", key, &j) || j.Digest != digest {
 			return Job{}, errors.New("REQUEST_CONFLICT")
 		}
-		if j.Project != "" && j.Project != c.Project {
-			return Job{}, errors.New("PROJECT_DISABLED")
+		// 只有在工作区准备阶段失败才可按同号恢复，此时还没有向 T3 发消息。
+		if j.State != "failed" || j.Project != "" || j.Workspace.Name == "" || j.Previous.ThreadID != "" {
+			return j, nil
 		}
-		return j, nil
+		failed = j
 	}
-	if in.Profile != "" {
-		return j, errors.New("UNSUPPORTED_PROFILE")
-	}
-	if c.Pause || !ready || c.Route == "" && !c.QueryOnly {
+	if c.Pause {
 		return j, errors.New("BRIDGE_PAUSED")
 	}
-	now := time.Now().Unix()
-	j = Job{Key: rand.Text(), Digest: digest, Created: now, Updated: now, Message: in.Message, Title: strings.TrimSpace(in.Title), Revision: 1, Ref: strings.ToUpper(rand.Text()[:8]), State: "queued", Model: c.Model, Allowed: c.Summary, Route: c.Route}
-	if c.QueryOnly {
-		j.Route = ""
+	if !ready {
+		return j, errors.New("请连接 T3 或更新授权")
+	}
+	j = newJob(c, in.Title)
+	if failed.Key != "" {
+		j.Ref, j.Revision = failed.Ref, failed.Revision+1
+	}
+	j.Digest, j.Message, j.RuntimeMode = digest, in.Message, in.RuntimeMode
+	j.FallbackModel = c.Model
+	if in.Model != nil {
+		j.Model = *in.Model
 	}
 	if method == "task_followup" {
 		old, ok := latest(t, in.Ref)
-		if !ok || old.Revision != in.Expected || old.State != "completed" {
+		if !ok || old.Revision != in.Expected || old.Binding.ThreadID == "" {
 			return j, errors.New("REVISION_CONFLICT")
 		}
-		if old.Project != "" && old.Project != c.Project {
-			return j, errors.New("PROJECT_DISABLED")
+		j.Ref, j.Title, j.Revision, j.Previous, j.Model = old.Ref, old.Title, old.Revision+1, old.Binding, old.Model
+		j.Project, j.Root, j.Workspace, j.Scratch = old.Project, old.Root, old.Workspace, old.Scratch
+		if old.ResultRun != "" {
+			j.Previous.RunID = old.ResultRun
 		}
-		j.Ref, j.Title, j.Revision, j.Previous, j.Model, j.Project = old.Ref, old.Title, old.Revision+1, old.Binding, old.Model, old.Project
-		j.Root = old.Root
-		j.Base = old.Base
-		j.Remote = old.Remote
-		j.Previous.RunID = old.ResultRun
-		j.Allowed = j.Allowed && old.Allowed
 	} else {
-		if j.Title == "" || len(j.Title) > 240 || in.Ref != "" {
+		j.PrepareOnly = method == "workspace_prepare"
+		if j.PrepareOnly && in.Workspace == nil {
+			return j, errors.New("需要指定需求")
+		}
+		if in.Workspace != nil {
+			if in.ProjectID != "" || in.Target.Alias != "" || strings.TrimSpace(in.Workspace.Name) == "" {
+				return j, errors.New("请指定唯一需求名称")
+			}
+			j.Workspace = *in.Workspace
+			j.Workspace.Name = strings.TrimSpace(j.Workspace.Name)
+			j.Workspace.Root, j.Workspace.ProjectID = "", ""
+			if j.Title == "" {
+				j.Title = j.Workspace.Name
+			}
+		} else if in.ProjectID != "" {
+			j.Project = in.ProjectID
+			// Bridge 已知的需求从 Git 重新核对各仓身份、分支和目录后再启动。
+			if w := workspaceForProject(t, in.ProjectID); w.Name != "" {
+				j.Workspace = w
+				j.Project = ""
+			}
+		} else if in.Target.Alias != "" && in.Target.Alias != "scratch" {
+			// 兼容升级前保存的项目引用。
+			if c.Project == "" || in.Target.Alias != c.Alias {
+				return j, errors.New("未知旧版别名，请传 project_id 或 workspace")
+			}
+			j.Project, j.Root, j.Base, j.Remote = c.Project, c.Root, c.Base, c.Remote
+		} else if in.Target.Intent != "" && in.Target.Intent != "scratch" {
+			return j, errors.New("需要指定项目")
+		}
+		j.Scratch = j.Project == "" && j.Workspace.Name == ""
+		if j.Title == "" || in.Ref != "" {
 			return j, errors.New("INVALID_TITLE")
 		}
-		if in.Target.Alias != "" && in.Target.Alias != "scratch" {
-			if c.Project == "" || in.Target.Alias != c.Alias || in.Target.Intent != "develop" || c.Base == "" {
-				return j, errors.New("PROJECT_DISABLED")
-			}
-			j.Root = c.Root
-			j.Project, j.Base, j.Remote, j.Allowed = c.Project, c.Base, c.Remote, false
-		} else if in.Target.Intent != "" && in.Target.Intent != "scratch" {
-			return j, errors.New("UNSUPPORTED_INTENT")
-		}
-		if _, exists := latest(t, j.Ref); exists {
-			return j, errors.New("RETRY")
-		}
-	}
-	if !slices.Contains(models, j.Model) {
-		return j, errors.New("MODEL_UNAVAILABLE")
-	}
-	count := 0
-	for _, item := range store.All[Job](t, "operations") {
-		if item.State == "queued" {
-			count++
-		}
-	}
-	if count >= 20 {
-		return j, errors.New("QUEUE_FULL")
 	}
 	t.Put("requests", id, j.Key)
 	t.Put("tasks", j.Ref, j.Key)
 	t.Put("operations", j.Key, j)
 	return j, nil
+}
+
+// newJob 为异步派单和原生跟踪共用通知偏好及短引用。
+func newJob(c Config, title string) Job {
+	now := time.Now().Unix()
+	j := Job{Key: rand.Text(), Ref: strings.ToUpper(rand.Text()[:8]), Title: strings.TrimSpace(title), Created: now, Updated: now, State: "queued", Revision: 1, Allowed: c.Summary}
+	if !c.QueryOnly {
+		j.Route = c.Route
+	}
+	return j
 }

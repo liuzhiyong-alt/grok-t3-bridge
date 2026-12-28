@@ -16,13 +16,15 @@ import (
 
 type Route struct{ URL, Secret, ID string }
 type Notice struct {
-	Schema   string `json:"schema"`
-	ID       string `json:"delivery_id"`
-	Ref      string `json:"task_ref"`
-	Revision int    `json:"revision"`
-	Kind     string `json:"kind"`
-	Title    string `json:"title,omitempty"`
-	Summary  string `json:"summary,omitempty"`
+	Link      string `json:"link,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
+	Schema    string `json:"schema"`
+	ID        string `json:"delivery_id"`
+	Ref       string `json:"task_ref"`
+	Revision  int    `json:"revision"`
+	Kind      string `json:"kind"`
+	Title     string `json:"title,omitempty"`
+	Summary   string `json:"summary,omitempty"`
 }
 type Entry struct {
 	Notice       Notice

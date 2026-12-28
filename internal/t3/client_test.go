@@ -73,8 +73,13 @@ func TestDiscovery(t *testing.T) {
 	}
 	c := New(Auth{Origin: srv.URL, Token: "example"})
 	ctx := context.Background()
-	if models, err := c.Probe(ctx); err != nil || len(models) != 1 {
+	if err := c.Probe(ctx); err != nil {
 		t.Fatal(err)
+	}
+	// 模型能力改走原生接口，验证嵌套信息完整返回。
+	raw, err := c.Native(ctx, "tools/call", json.RawMessage(`{"name":"orchestrator_capabilities","arguments":{}}`))
+	if err != nil || !strings.Contains(string(raw), `"models":[{"id":"m"}]`) {
+		t.Fatal(string(raw), err)
 	}
 	got := false
 	c.Stream(ctx, Events[0], "", func(kind string, event Event) error { got = kind == "active" && event.Cursor == "1"; return nil })

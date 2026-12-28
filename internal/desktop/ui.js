@@ -1,6 +1,7 @@
 const $ = (id) => document.getElementById(id);
 let query = "",
-  page = "",
+  page = "tasks",
+  rootsDraft,
   data,
   last = "",
   timer,
@@ -8,12 +9,14 @@ let query = "",
 const labels = {
   running: "执行中",
   queued: "已登记",
+  preparing: "准备工作区",
   dispatching: "派发中",
-  waiting: "等你处理",
+  steered: "已合并到同轮补充",
+  waiting: "等待输入或审批",
   completed: "已结束",
   review: "待核对",
   failed: "失败",
-  uncertain: "正在核对",
+  uncertain: "回执待核对",
   cancelled: "已取消",
   interrupted: "中断",
   pending: "等待发送",
@@ -66,18 +69,8 @@ function toast(s) {
   clearTimeout(timer);
   timer = setTimeout(() => ($("toast").textContent = ""), 5000);
 }
-// 将随机码与操作分开，避免把校验码误认作按钮名称。
-function connectionProof(code, verified) {
-  if (!code) return "";
-  const same = code === verified;
-  return '<div class="proof"><div><span>连接校验码</span> <code>' +
-    esc(code) + "</code><p>" +
-    (same ? "已与 Grok 核对。再次调用 bridge_ping 可生成新码。" :
-      "请与 Grok 私聊中的校验码核对。两边相同才确认。") +
-    "</p></div>" + (same ? tag("已确认") : btn("confirm", "确认一致", code)) + "</div>";
-}
 // 设置页展示实际下载和核验结果，明确区分检查与安装。
-function updatePanel(u) {
+function updatePanel(u, blocked) {
   const labels = {
     idle: "等待检查", source: "本地开发版，不检查更新", latest: "已是最新版本",
     checking: "正在检查…", found: "发现新版本", available: "当前位置无法替换，请从 GitHub Release 手动安装",
@@ -87,10 +80,11 @@ function updatePanel(u) {
   const version = u.new_version ? "  →  " + u.new_version : "";
   const when = Date.parse(u.last_checked);
   const detail = [labels[u.status], u.check_error || u.error,
-    when > 0 ? "上次检查 " + new Date(when).toLocaleString("zh-CN") : ""].filter(Boolean).join(" · ");
+    when > 0 ? "上次检查 " + new Date(when).toLocaleString("zh-CN") : "",
+    u.status === "ready" ? blocked : ""].filter(Boolean).join(" · ");
   let actions = "";
   if (u.status === "ready") {
-    actions = btn("update", "安装并重启", "install", "primary") +
+    actions = (blocked ? '<button disabled>安装并重启</button>' : btn("update", "安装并重启", "install", "primary")) +
       (u.dismissed ? "" : btn("update", "稍后提醒", "later"));
   } else if (!["checking","applying","downloading","source"].includes(u.status)) {
     actions = btn("update", "检查更新", "check");
@@ -101,116 +95,79 @@ function updatePanel(u) {
     row("自动更新", "启动时和每 6 小时检查 GitHub Release，自动下载并校验，确认后安装。私有仓库需要 GitHub CLI 已登录。")
   );
 }
-// 连接向导按真实状态呈现可恢复的步骤。
-function setup(s, c) {
-  const models = (s.Models || [])
-    .map(
-      (m, i) =>
-        '<option value="' +
-        i +
-        '" ' +
-        (m.model === c.Model.model && m.instanceId === c.Model.instanceId
-          ? "selected"
-          : "") +
-        ">" +
-        esc(m.instanceId + "  /  " + m.model) +
-        "</option>",
-    )
-    .join("");
+// 连接与事件订阅分别显示，断流时保留当前的派单状态。
+function connectionStatus(s) {
+  const remaining = s.Expires - Date.now() / 1000;
+  if (s.Expires > 0 && remaining <= 0) {
+    return { label: "授权已到期", detail: "请重新授权 T3，随后核对在途任务。", alert: true };
+  }
+  if (!s.Connected) {
+    return {
+      label: s.Expires > 0 ? "T3 暂不可用" : "等待 T3 授权",
+      detail: s.Issue || "请在 T3 登录，然后在连接与设置中授权 Bridge。",
+      alert: true,
+    };
+  }
+  if (s.Streams !== 3) {
+    return {
+      label: "T3 已连接 · 轮询中",
+      detail: "事件流未全部连接，Bridge 改为轮询任务状态，通知可能延迟。",
+      alert: true,
+      available: true,
+    };
+  }
+  if (s.Expires > 0 && remaining <= 86400) {
+    return { label: "授权即将到期", detail: "T3 授权将在 24 小时内到期，可提前重新授权。", alert: true, available: true };
+  }
+  return { label: "T3 已连接", detail: "事件监听正常。", alert: false, available: true };
+}
+
+// 根目录由任务引擎填充默认值，编辑期间保留当前输入。
+function rootSettings(c) {
+  const roots = rootsDraft || c;
+  return '<div class="row"><div class="roots"><div class="root-fields">' +
+    '<label for="codeRoot">仓库来源目录</label><input id="codeRoot" value="' + esc(roots.CodeRoot) + '">' +
+    '<label for="workRoot">需求工作区根目录</label><input id="workRoot" value="' + esc(roots.WorkRoot) + '">' +
+    '</div><p>填写本机绝对路径，留空恢复默认目录。</p><div class="actions">' +
+    btn("roots", "保存根目录") + "</div></div></div>";
+}
+
+// 设置页提供 T3 授权、目录和通知配置，各项可以独立操作。
+function setup(s, c, connection) {
+  const noticePaused = c.Quiet || c.QueryOnly;
   return (
-    intro(
-      "连接与设置",
-      "按顺序完成首次连接。授权和通知密钥由本机系统加密保管。",
-    ) +
+    "<h1>连接与设置</h1><h2>T3 与工作区</h2>" +
     group(
-      row(
-        "01　登录时启动",
-        labels[data.login] || "尚未配置",
-        btn(
-              "login",
-              ["enabled","moved","inactive"].includes(data.login) ? "关闭自启" : "启用自启",
-              ["enabled","moved","inactive"].includes(data.login) ? "disable" : "enable",
-            ),
-      ) +
-        row(
-          "02　授权 T3 Code",
-          data.message ||
-            s.Issue ||
-            (s.Streams !== 3
-              ? "正在连接事件流"
-              : c.Model.model
-                ? "事件监听已连接"
-                : "事件监听已连接，请选择默认模型。"),
-          btn(
-            "authorize",
-            data.checking ? "等待授权…" : s.Models ? "重新授权" : "连接 T3",
-            "",
-            "primary",
-          ),
-        ) +
-        (models
-          ? '<div class="row"><div style="width:100%">默认模型<select id="model"><option value="">选择模型…</option>' +
-            models +
-            "</select></div></div>"
-          : "") +
-        '<div class="row"><div><strong>03　Grok 本机连接器</strong><p>在 Grok Bot 的「连接应用」添加自定义连接器，选择「命令 → 这台电脑」。粘贴下方路径，' + (data.windows ? "参数填写 --mcp。" : "参数留空。") + '在 Grok 私聊中调用 bridge_ping 获取连接校验码。</p><code>' +
-        esc(data.command) +
-        '</code><div class="actions">' +
-        btn("copy", "复制命令") +
-        btn("copy", "复制 Skill", "skill") +
-        (c.Probe ? tag("已验证") : "") +
-        "</div>" +
-        connectionProof(s.Probe, c.Probe) +
-        "</div></div>" +
-        '<div class="row"><div><strong>04　结果通知</strong><p>将例程指令发送给个人 Bot。在例程详情复制地址和密钥，依次粘贴到安全输入框。收到测试消息后输入校验码。</p><div class="actions">' +
-        btn("copy", "复制例程指令", "routine") +
-        btn("route", c.Route ? "更换并验证" : "配置并试发") +
-        '<input id="verify" placeholder="聊天校验码" size="10" maxlength="8">' +
-        btn("verify", "验证") +
-        (c.Route ? tag("已验证") : "") +
-        "</div></div></div>" +
-        row(
-          "05　允许派单",
-          c.Enabled
-            ? "已启用。请保留 Grok 每次调用确认。"
-            : "默认关闭，开启后可发起受监督的 Scratch 任务。",
-          btn("enabled", c.Enabled ? "关闭" : "启用派单", "", "primary"),
-        ),
+      row(connection.label, data.message || connection.detail,
+        data.checking ? '<button disabled>等待授权…</button>' :
+          btn("authorize", s.Connected || s.Expires > 0 ? "重新授权" : "连接 T3", "", "primary")) +
+      row("项目管理授权",
+        "请先在 T3 登录。在 T3 授权页面为 Bridge 选择 Full access（完全访问），以便创建和管理项目。") +
+      row("授权到期", date(s.Expires)) +
+      rootSettings(c)
     ) +
-    "<h2>隐私与投递</h2>" +
+    "<h2>Grok 本机连接器</h2>" +
     group(
-      row(
-        "仅查询模式",
-        "不发送通知，新任务以后也不会补发。",
-        btn("query", c.QueryOnly ? "已开启" : "已关闭"),
-      ) +
-        row(
-          "允许简短结论",
-          "仅对新 Scratch 任务发送筛选过的标题和公开摘要。",
-          btn("summary", c.Summary ? "已开启" : "已关闭"),
-        ) +
-        row(
-          "暂停通知",
-          "保留待发队列，恢复后继续。",
-          btn("quiet", c.Quiet ? "恢复通知" : "暂停通知"),
-        ),
+      '<div class="row"><div><p>在 Grok Bot 的「连接应用」添加自定义连接器，选择「命令 → 这台电脑」。粘贴下方路径，' +
+      (data.windows ? "参数填写 --mcp。" : "参数留空。") +
+      '</p><code>' + esc(data.command) + '</code><div class="actions">' +
+      btn("copy", "复制命令") + btn("copy", "复制 Skill", "skill") +
+      "</div></div></div>"
     ) +
-    updatePanel(data.update) +
-    "<h2>个人项目 · 试用</h2>" +
+    "<h2>结果通知</h2>" +
     group(
-      '<div class="row"><div class="project"><strong>开发别名 personal</strong><p>仅允许一个由你确认的个人 Git 仓库。T3 使用独立工作树，仅外发状态。受监督模式无法保证只读，禁止接入公司项目。</p>' +
-        (c.Project
-          ? "<p>" +
-            esc(c.Root) +
-            " · " +
-            esc(c.Base) +
-            "</p>" +
-            btn("project", "移除授权", "remove")
-          : '<div class="actions"><input id="root" placeholder="已在 T3 打开的个人仓库绝对路径">' +
-            btn("project", "核实并登记") +
-            "</div>") +
-        "</div></div>",
-    )
+      '<div class="row"><div><strong>' + (c.Route ? "通知路由已验证" : "通知路由未配置") +
+      '</strong><p>将例程指令发送给个人 Bot。在例程详情复制地址和密钥。收到测试消息后输入校验码。</p><div class="actions">' +
+      btn("copy", "复制例程指令", "routine") +
+      btn("route", c.Route ? "更换并验证" : "配置并试发") +
+      '<input id="verify" aria-label="聊天校验码" placeholder="聊天校验码" size="10" maxlength="8">' +
+      btn("verify", "验证") + "</div></div></div>" +
+      row("暂停通知", c.QueryOnly ? "通知已停用，可在这里恢复。" : "暂停期间保留待发通知。",
+        btn("quiet", noticePaused ? "恢复通知" : "暂停通知")) +
+      row("通知内容", c.Summary ? "状态、标题、简短结论和原会话链接" : "仅发送状态",
+        btn("summary", c.Summary ? "仅发送状态" : "附上简短结论"))
+    ) +
+    updatePanel(data.update, data.updateBlocked)
   );
 }
 // 任务和通知分别渲染，避免把 HTTP 受理显示成消息已读。
@@ -222,79 +179,90 @@ function render() {
     c = s.Config,
     jobs = (s.Jobs || []).slice().reverse(),
     notices = (s.Notices || []).slice().reverse();
-  if (!page) page = c.Enabled ? "tasks" : "setup";
+  const connection = connectionStatus(s);
   document
     .querySelectorAll("[data-page]")
     .forEach((b) => (b.className = b.dataset.page === page ? "selected" : ""));
   $("health").innerHTML =
     '<strong style="margin:0;font-size:13px">' +
-    (s.Streams === 3 ? "●  T3 已连接" : "○  等待连接") +
+    esc(connection.label) +
     "</strong><small>Bridge " + esc(data.update.current_version) +
     (data.update.new_version && !data.update.dismissed ? " · 有新版本" : " · 本机") + "</small>";
   let html = "";
-  if (page === "setup") html = setup(s, c);
-  if (page === "tasks") html = taskRows(jobs, c, expanded);
+  if (page === "setup") html = setup(s, c, connection);
+  if (page === "tasks") html = taskRows(jobs, c, expanded, connection);
   if (page === "delivery") html = deliveryRows(notices);
-  if (page === "diagnose") html = diagnostics(s, c);
+  if (page === "diagnose") html = diagnostics(s, c, connection);
   $("main").innerHTML = html;
   filterTasks();
 }
-// 轮次详情只渲染本机已核验的绑定。
-function taskRows(jobs, c, expanded) {
+// 需求使用固定根目录归组，旧项目按 T3 环境和项目标识归组。
+function taskGroups(jobs) {
+  const groups = new Map();
+  const recent = [...jobs].sort((a, b) => b.Updated - a.Updated || b.Created - a.Created);
+  for (const job of recent) {
+    const w = job.Workspace || {};
+    const project = w.ProjectID || job.Project;
+    let key = "scratch";
+    if (w.Root) key = "root:" + w.Root;
+    else if (project) key = JSON.stringify([job.Binding.EnvironmentID || "", project]);
+    else if (w.Name) key = "pending:" + w.Name;
+    let g = groups.get(key);
+    if (!g) {
+      const fallback = project ? "已有项目 " + project : w.Root || "Scratch";
+      g = { name: "", fallback, root: "", branch: "", pending: 0, jobs: [] };
+      groups.set(key, g);
+    }
+    g.name ||= w.Name;
+    g.root ||= w.Root || (project ? job.Root : "");
+    g.branch ||= w.Branch || job.Binding.Branch || "";
+    g.pending += needsAttention(job.State) ? 1 : 0;
+    g.jobs.push(job);
+  }
+  return groups.values();
+}
+
+// 等待用户处理和回执核对都计入需求的待处理任务。
+function needsAttention(state) {
+  return ["waiting", "review", "uncertain"].includes(state);
+}
+
+// 每条任务显示本轮状态和实际模型，原会话入口无需展开详情。
+function taskRow(j, g, expanded) {
+  const b = j.Binding;
+  const model = b.ModelSelection?.model ? b.ModelSelection : j.Model;
+  const state = labels[j.State] || j.State;
+  const filter = [j.Title, j.Ref, state, g.name || g.fallback, g.root, g.branch, model?.model].join(" ").toLowerCase();
+  return '<div class="row task-row" data-filter="' + esc(filter) + '">' +
+    '<details id="' + esc(j.Key) + '" ' + (expanded.has(j.Key) ? "open" : "") + ">" +
+    "<summary>" + esc(j.Title || j.Ref) + "　" + tag(j.State) + '<span class="task-meta">' +
+    esc([j.Ref + " · 第 " + j.Revision + " 轮", model?.model || "模型由 T3 选择", date(j.Updated)].join(" · ")) +
+    "</span></summary><p>" + esc(j.Error || j.Summary || "完整内容请在 T3 查看") +
+    "</p><code>" + esc(b.ThreadID) + "<br>" + esc(b.RunID) + "</code></details>" +
+    '<div class="task-actions">' +
+    (b.ThreadID && (b.Link || b.EnvironmentID) ? btn("open", "打开原会话", j.Key) : "") +
+    (needsAttention(j.State) || j.State === "running" ? btn("recheck", "重新核对", j.Key) : "") +
+    "</div></div>";
+}
+
+// 任务中心默认打开，授权和断流提示保留已跟踪任务的入口。
+function taskRows(jobs, c, expanded, connection) {
+  const dispatch = c.Pause ? "新派单已暂停" : connection.available ? "可接收新派单" : "连接后可派单";
+  const cards = [...taskGroups(jobs)].map((g) =>
+    '<section data-task-group><header class="task-group"><div><h2>' + esc(g.name || g.fallback) + "</h2>" +
+    (g.root ? "<p>" + esc([g.root, g.branch].filter(Boolean).join(" · ")) + "</p>" : "") +
+    '</div>' + (g.pending ? tag("待处理 " + g.pending) : "") + "</header>" +
+    g.jobs.map((j) => taskRow(j, g, expanded)).join("") + "</section>",
+  ).join("");
   return (
-    intro("任务中心", "按任务和轮次核对结果。需要审批时请在 T3 Code 中处理。") +
+    "<h1>任务中心</h1>" +
+    (connection.alert ? group(row(connection.label, connection.detail, '<button data-page="setup">连接与设置</button>')) : "") +
     '<div class="actions">' +
-    '<input id="search" placeholder="搜索标题、引用、状态或项目" value="' +
-    esc(query) +
-    '">' +
-    btn("pause", c.Pause ? "恢复新派单" : "暂停新派单") +
-    tag(c.Enabled ? "已开放" : "未开放") +
-    "</div>" +
-    group(
-      jobs
-        .map(
-          (j) =>
-            '<div class="row" data-filter="' +
-            esc(
-              [
-                j.Title,
-                j.Ref,
-                labels[j.State],
-                j.Project ? "personal" : "scratch",
-              ]
-                .join(" ")
-                .toLowerCase(),
-            ) +
-            '"><details id="' +
-            esc(j.Key) +
-            '" ' +
-            (expanded.has(j.Key) ? "open" : "") +
-            "><summary>" +
-            esc(j.Title) +
-            "　" +
-            tag(j.State) +
-            "　<code>" +
-            esc(j.Ref) +
-            " · 第 " +
-            j.Revision +
-            " 轮</code></summary><p>" +
-            esc(j.Error || j.Summary || "完整内容请在 T3 查看") +
-            "</p><code>" +
-            esc(j.Binding.ThreadID) +
-            "<br>" +
-            esc(j.Binding.RunID) +
-            "</code><p>" +
-            date(j.Updated) +
-            '</p><div class="actions">' +
-            (j.Binding.Link ? btn("open", "打开原会话", j.Key) : "") +
-            (["uncertain", "review", "running", "waiting"].includes(j.State)
-              ? btn("recheck", "重新核对", j.Key)
-              : "") +
-            "</div></details></div>",
-        )
-        .join("") ||
-        '<div class="blank"><strong>尚未收到任务</strong><p>连接完成后，在 Grok Bot 中说「交给 T3 帮我分析…」。</p></div>',
-    )
+    '<input id="search" aria-label="搜索任务" placeholder="搜索标题、引用、状态或需求" value="' +
+    esc(query) + '">' + btn("pause", c.Pause ? "恢复新派单" : "暂停新派单") +
+    tag(dispatch) + "</div>" +
+    (cards ? cards + '<p id="noTasks" hidden>没有符合条件的任务</p>' :
+      group('<div class="blank"><strong>尚未收到任务</strong><p>在 Grok Bot 中说「交给 T3 帮我分析…」。</p></div>'))
   );
 }
 // 补发保留原投递号。
@@ -332,50 +300,56 @@ function deliveryRows(notices) {
   );
 }
 // 诊断只暴露最近心跳与授权到期时间。
-function diagnostics(s, c) {
+function diagnostics(s, c, connection) {
   return (
     intro("运行诊断", "只显示连接信息，不显示密钥。") +
     group(
-      row("T3 事件流", s.Issue || "监听正常", tag(s.Streams + " / 3")) +
+      row("T3 事件流", s.Issue || connection.detail, tag(s.Streams + " / 3")) +
         row("授权到期", date(s.Expires)) +
         row("连接器", data.command) +
         row("最近本机调用", date(s.LastCall)) +
+        row("登录时启动", labels[data.login] || "尚未配置",
+          ["enabled", "moved", "inactive"].includes(data.login)
+            ? btn("login", "关闭自启", "disable")
+            : btn("login", "启用自启", "enable")) +
         Object.entries(s.Beats || {})
           .map(([k, v]) => row(k, date(v)))
           .join("") +
         row("通知路由", c.Route ? "已验证" : "尚未验证") +
         row(
           "本机存储",
-          "已结束任务 7 天后去除正文，30 天后删除映射。保留待处理任务。",
+          "已结束任务 7 天后清除正文。临时任务 30 天后清除映射，项目绑定和待处理任务保留。",
           btn("clean", "清理已结束记录"),
         ),
     ) +
     group(
       row(
         "停用指引",
-        "先暂停派单，核对任务和积压。在 Grok 暂停例程、移除连接器和 Skill，在 T3 撤销授权。在设置中关闭登录自启，再退出应用。",
+        "先暂停派单，核对任务和积压。在 Grok 暂停例程、移除连接器和 Skill，在 T3 撤销授权。在运行诊断关闭登录自启，再退出应用。",
         btn("forget", "清除本机授权"),
       ),
     )
   );
 }
 // 窗口只通过内嵌资源处理器操作后台。
-async function call(Action = "status", Value = "", Model) {
+async function call(Action = "status", Value = "", roots) {
   if (working) return;
   working = true;
   try {
     const r = await fetch("/api", {
       method: "POST",
       headers: { "X-Bridge": "local", "Content-Type": "application/json" },
-      body: JSON.stringify({ Action, Value, Model }),
+      body: JSON.stringify({ Action, Value, ...roots }),
     });
     const raw = await r.text();
     if (!r.ok) throw Error(raw);
+    if (Action === "roots") rootsDraft = undefined;
     if (raw !== last || Action !== "status") {
       data = JSON.parse(raw);
       last = raw;
       render();
     }
+    if (Action === "roots") toast("已保存根目录");
     if (Action === "copy") toast("已复制到剪贴板");
     if (Action === "route") toast("已提交测试消息，请在目标聊天核对");
   } catch (e) {
@@ -399,28 +373,34 @@ document.addEventListener("click", (ev) => {
     v = $("verify").value.trim();
     if (!v) return;
   }
-  if (a === "project") {
-    v = v === "remove" ? "" : $("root").value.trim();
+  if (a === "roots") {
+    call(a, "", { CodeRoot: $("codeRoot").value, WorkRoot: $("workRoot").value });
+    return;
   }
-  call(a, v);
+  if (a) call(a, v);
 });
-document.addEventListener("change", (ev) => {
-  if (ev.target.id === "model" && ev.target.value !== "")
-    call("model", "", data.state.Models[Number(ev.target.value)]);
-});
-// 本机检索只过滤已有行，不发送搜索词。
+// 搜索只过滤本地任务，并隐藏没有匹配任务的需求组。
 function filterTasks() {
-  document
-    .querySelectorAll("[data-filter]")
-    .forEach(
-      (el) =>
-        (el.hidden = !el.dataset.filter.includes(query.trim().toLowerCase())),
-    );
+  const term = query.trim().toLowerCase();
+  let anyMatch = false;
+  for (const group of document.querySelectorAll("[data-task-group]")) {
+    let groupMatch = false;
+    for (const row of group.querySelectorAll("[data-filter]")) {
+      row.hidden = !row.dataset.filter.includes(term);
+      groupMatch ||= !row.hidden;
+    }
+    group.hidden = !groupMatch;
+    anyMatch ||= groupMatch;
+  }
+  if ($("noTasks")) $("noTasks").hidden = anyMatch;
 }
 document.addEventListener("input", (ev) => {
   if (ev.target.id === "search") {
     query = ev.target.value;
     filterTasks();
+  }
+  if (["codeRoot", "workRoot"].includes(ev.target.id)) {
+    rootsDraft = { CodeRoot: $("codeRoot").value, WorkRoot: $("workRoot").value };
   }
 });
 document.addEventListener("visibilitychange", () => {

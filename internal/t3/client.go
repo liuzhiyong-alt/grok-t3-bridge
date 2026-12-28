@@ -8,18 +8,29 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/version"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/version"
 )
 
 type T3Options struct {
 	Origin, HomeDir, RuntimePath string
 	Port                         int
 }
+
+// ErrNoDefaultModel 表示 T3 需要调用方选定模型才能创建会话。
+var ErrNoDefaultModel = errors.New("T3 没有默认模型，请用 orchestrator_capabilities 选择可用模型后传入 model")
+
+// ErrDenied 表示 T3 明确拒绝执行，无需按丢失回执恢复。
+var ErrDenied = errors.New("T3 授权不足，请在「连接与设置」重新授权并选择 Full Access")
+
+// ErrInvalidRequest 表示上游已拒绝参数，避免将其误报为网络中断。
+var ErrInvalidRequest = errors.New("T3 拒绝请求参数，请核对目标、模型和执行模式")
 
 var ErrUnavailable = errors.New("请启动本机 T3 Code")
 
@@ -33,7 +44,8 @@ type Auth struct {
 }
 type Client struct {
 	Auth
-	http *http.Client
+	http       *http.Client
+	nativeHTTP *http.Client
 }
 type Model struct {
 	InstanceID string `json:"instanceId"`
@@ -44,22 +56,46 @@ var Events = []string{"thread.run_settled", "thread.needs_input", "thread.input_
 
 // New 禁止系统代理和跨站跳转，每次发送凭据前重新核对本机地址。
 func New(a Auth) *Client {
-	return &Client{a, &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 12 * time.Second, IdleConnTimeout: 30 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	transport := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+		IdleConnTimeout:     30 * time.Second,
+		MaxIdleConnsPerHost: 8,
+	}
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	// 原生工具允许等到上游任务完成后才发响应头，使用调用方的期限。
+	legacy := transport.Clone()
+	legacy.ResponseHeaderTimeout = 12 * time.Second
+	return &Client{
+		Auth:       a,
+		http:       &http.Client{Transport: legacy, CheckRedirect: noRedirect},
+		nativeHTTP: &http.Client{Transport: transport, CheckRedirect: noRedirect},
+	}
 }
 
 // post 采用无会话的新版协议，方法和工具名同时写入路由头。
 func (c *Client) post(ctx context.Context, method string, p object) (*http.Response, error) {
+	p["_meta"] = object{"io.modelcontextprotocol/protocolVersion": protocol, "io.modelcontextprotocol/clientInfo": object{"name": "Grok T3 Bridge", "version": version.Current}, "io.modelcontextprotocol/clientCapabilities": object{"extensions": object{"io.modelcontextprotocol/events": object{}}}}
+	data, err := json.Marshal(object{"jsonrpc": "2.0", "id": 1, "method": method, "params": p})
+	if err != nil {
+		return nil, err
+	}
+	name, _ := p["name"].(string)
+	resp, err := c.send(ctx, c.http, method, name, data)
+	if err == nil && resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("T3 %s HTTP %d", method, resp.StatusCode)
+	}
+	return resp, err
+}
+
+// send 在发送凭据前核对本机 T3 地址和授权，并复用请求路由头。
+func (c *Client) send(ctx context.Context, client *http.Client, method, name string, data []byte) (*http.Response, error) {
 	state, err := discover(T3Options{})
 	if err != nil {
 		return nil, err
 	}
 	if state.Origin != c.Origin || c.Token == "" || c.Expires > 0 && time.Now().Unix() >= c.Expires {
 		return nil, errors.New("T3 地址变化或授权过期，请重新授权")
-	}
-	p["_meta"] = object{"io.modelcontextprotocol/protocolVersion": protocol, "io.modelcontextprotocol/clientInfo": object{"name": "Grok T3 Bridge", "version": version.Current}, "io.modelcontextprotocol/clientCapabilities": object{"extensions": object{"io.modelcontextprotocol/events": object{}}}}
-	data, err := json.Marshal(object{"jsonrpc": "2.0", "id": 1, "method": method, "params": p})
-	if err != nil {
-		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", c.Origin+"/mcp", bytes.NewReader(data))
 	if err != nil {
@@ -70,16 +106,15 @@ func (c *Client) post(ctx context.Context, method string, p object) (*http.Respo
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("MCP-Protocol-Version", protocol)
 	req.Header.Set("MCP-Method", method)
-	if n, ok := p["name"].(string); ok {
-		req.Header.Set("MCP-Name", n)
+	if name != "" {
+		req.Header.Set("MCP-Name", name)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, ErrUnavailable
-	}
-	if resp.StatusCode != 200 {
-		resp.Body.Close()
-		return nil, fmt.Errorf("T3 %s HTTP %d", method, resp.StatusCode)
 	}
 	return resp, nil
 }
@@ -206,10 +241,15 @@ func (c *Client) tool(ctx context.Context, name string, args map[string]any, out
 	}
 	switch failure.Code {
 	case "capability_denied":
-		return fmt.Errorf("%s: T3 授权不足，请检查应用权限", name)
+		return fmt.Errorf("%s: %w", name, ErrDenied)
 	case "runtime_mode_escalation_denied":
 		return errors.New("目标会话权限超出当前 T3 授权，请检查绑定")
-	case "thread_not_found", "invalid_request":
+	case "invalid_request":
+		if name == "t3_thread_launch" && strings.Contains(string(raw), "project has no default model") {
+			return ErrNoDefaultModel
+		}
+		return fmt.Errorf("%s: %w", name, ErrInvalidRequest)
+	case "thread_not_found":
 		return fmt.Errorf("%s: T3 目标失效或参数无效，请检查配置", name)
 	}
 	if result.IsError || failure.Code != "" {

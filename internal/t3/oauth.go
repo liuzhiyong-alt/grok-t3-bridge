@@ -35,7 +35,7 @@ func oauthPost(ctx context.Context, endpoint, kind, body string, out any) error 
 	return json.NewDecoder(io.LimitReader(res.Body, 65536)).Decode(out)
 }
 
-// Login 为独立客户端申请受监督授权，随机回环端口只在 PKCE 流程期间存在。
+// Login 为独立客户端申请用户所选的 T3 授权，随机回环端口只在 PKCE 流程期间存在。
 func Login(ctx context.Context, open func(string) error) (Auth, error) {
 	state, err := discover(T3Options{})
 	if err != nil {
@@ -83,7 +83,7 @@ func Login(ctx context.Context, open func(string) error) (Auth, error) {
 			if t.TTL > 0 {
 				a.Expires = time.Now().Unix() + t.TTL
 			}
-			io.WriteString(w, "T3 已授权，请回到 Grok T3 Bridge 选择模型。")
+			io.WriteString(w, "T3 已授权，可以关闭此页面并返回 Grok T3 Bridge。")
 			done <- a
 		})
 	})}

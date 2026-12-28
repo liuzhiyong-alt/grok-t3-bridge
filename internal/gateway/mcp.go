@@ -1,4 +1,4 @@
-// Package gateway 只暴露固定 MCP 工具。后台不可用时不尝试拉起或复制服务。
+// Package gateway 将连接器的 MCP 消息经本机通道转给 Bridge 或 T3。
 package gateway
 
 import (
@@ -7,164 +7,212 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/version"
 	"io"
-
+	"net"
 	"strings"
+	"sync"
 	"time"
 )
 
 type obj = map[string]any
-type Call struct {
-	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments"`
-}
-type Reply struct {
-	Value any
-	Error string
-}
+
 type Request struct {
-	ID     json.RawMessage
-	Method string
-	Params json.RawMessage
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
 }
 
-const max = 128 << 10
+type session struct {
+	enc     *json.Encoder
+	writeMu sync.Mutex
+	err     error
 
-// Serve 仅允许当前用户通过本机通道操作。
-func Serve(ctx context.Context, handle func(Call) Reply) error {
-	l, err := listen()
-	if err != nil {
-		return err
-	}
-	go func() {
-		defer l.Close()
-		stop := context.AfterFunc(ctx, func() { l.Close() })
-		defer stop()
-		for {
-			conn, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer conn.Close()
-				conn.SetDeadline(time.Now().Add(5 * time.Second))
-				var c Call
-				if json.NewDecoder(io.LimitReader(conn, max)).Decode(&c) == nil {
-					json.NewEncoder(conn).Encode(handle(c))
+	connect func() (net.Conn, error)
+	mu      sync.Mutex
+	pending map[string]context.CancelFunc
+	catalog *toolCatalog
+	seen    string
+}
+
+// Stdio 按行收发 JSON-RPC。原生调用并行运行，标准输出只写协议消息。
+func Stdio(in io.Reader, out io.Writer) error {
+	return stdio(in, out, dial, 30*time.Second)
+}
+
+// stdio 按输入顺序处理握手和取消，其余请求独立等待上游响应。
+func stdio(in io.Reader, out io.Writer, connect func() (net.Conn, error), refresh time.Duration) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &session{enc: json.NewEncoder(out), connect: connect, pending: make(map[string]context.CancelFunc)}
+	var watch, pending sync.WaitGroup
+	startWatch := sync.OnceFunc(func() {
+		if refresh > 0 {
+			watch.Go(func() { s.watchTools(ctx, refresh) })
+		}
+	})
+
+	reader := bufio.NewReader(in)
+	for {
+		line, err := reader.ReadBytes('\n')
+		var r Request
+		if len(bytes.TrimSpace(line)) != 0 {
+			switch {
+			case !json.Valid(line):
+				_ = s.write(reply(nil, Reply{}, -32700, "无效的 JSON"))
+			case json.Unmarshal(line, &r) != nil || r.Method == "" || r.JSONRPC != "" && r.JSONRPC != "2.0":
+				_ = s.write(reply(r.ID, Reply{}, -32600, "无效的 MCP 请求"))
+			case r.Method == "initialize" || r.Method == "server/discover":
+				if len(r.ID) != 0 {
+					_ = s.write(reply(r.ID, s.initialize(ctx, r), 0, ""))
+					if r.Method == "server/discover" {
+						startWatch()
+					}
 				}
-			}()
-		}
-	}()
-	return nil
-}
-
-// Forward 适配器只发一个本机请求，不接触数据库、凭据和 T3。
-func Forward(c Call) Reply {
-	conn, err := dial()
-	if err != nil {
-		return Reply{Error: "Bridge 未运行，请打开应用"}
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(6 * time.Second))
-	var result Reply
-	if json.NewEncoder(conn).Encode(c) != nil || json.NewDecoder(io.LimitReader(conn, max*2)).Decode(&result) != nil {
-		return Reply{Error: "回执未知，请用原 request_id 查询"}
-	}
-	return result
-}
-
-// tools 只描述已受后台授权逻辑保护的参数。
-func tools() []obj {
-	s := obj{"type": "string", "minLength": 1}
-	i := obj{"type": "integer", "minimum": 1}
-	tool := func(name, desc string, properties obj, req ...string) obj {
-		schema := obj{"type": "object", "properties": properties, "additionalProperties": false}
-		if len(req) > 0 {
-			schema["required"] = req
-		}
-		return obj{"name": name, "description": desc, "inputSchema": schema}
-	}
-	target := obj{"type": "object", "properties": obj{"project_alias": s, "intent": s}, "additionalProperties": false}
-	return []obj{
-		tool("bridge_ping", "检查本机 Bridge，返回一次性校验码。", obj{}),
-		tool("task_submit", "仅在用户要求时向 T3 新派一个独立任务，默认 Scratch。生成唯一 request_id，重试复用。收到回执即停止等待。", obj{"request_id": s, "title": s, "message": s, "target": target}, "request_id", "title", "message"),
-		tool("task_list", "列出此 Bridge 登记的最近任务，用于消解指代。", obj{}),
-		tool("task_get", "查询指定任务状态与允许展示的摘要。", obj{"task_ref": s, "revision": i}, "task_ref"),
-		tool("task_followup", "只在唯一匹配时向原会话追问。使用查询到的当前版本，新请求号，冲突时请用户确认。", obj{"request_id": s, "task_ref": s, "message": s, "expected_revision": i}, "request_id", "task_ref", "message", "expected_revision"),
-	}
-}
-
-// respond 处理旧版 stdio 协商和只读发现，调用失败以 MCP 工具错误返回。
-func respond(r Request, forward func(Call) Reply) obj {
-	msg := obj{"jsonrpc": "2.0", "id": r.ID}
-	fail := func(code int) obj { msg["error"] = obj{"code": code, "message": "Invalid MCP request"}; return msg }
-	if len(r.ID) == 0 {
-		return nil
-	}
-	switch r.Method {
-	case "initialize":
-		var p struct{ ProtocolVersion string }
-		json.Unmarshal(r.Params, &p)
-		switch p.ProtocolVersion {
-		case "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25":
-		default:
-			p.ProtocolVersion = "2025-06-18"
-		}
-		msg["result"] = obj{"protocolVersion": p.ProtocolVersion, "serverInfo": obj{"name": "grok-t3-bridge", "version": version.Current}, "capabilities": obj{"tools": obj{}}}
-	case "ping":
-		msg["result"] = obj{}
-	case "tools/list":
-		msg["result"] = obj{"tools": tools()}
-	case "tools/call":
-		var c Call
-		if json.Unmarshal(r.Params, &c) != nil {
-			return fail(-32602)
-		}
-		allowed := false
-		for _, t := range tools() {
-			if t["name"] == c.Name {
-				allowed = true
+			case r.Method == "notifications/initialized":
+				startWatch()
+			case r.Method == "notifications/cancelled":
+				s.cancel(r.Params)
+			default:
+				s.start(ctx, r, &pending)
 			}
 		}
-		if !allowed {
-			return fail(-32602)
+		if err != nil {
+			cancel()
+			pending.Wait()
+			watch.Wait()
+			if s.err != nil {
+				return s.err
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
 		}
-		if len(c.Arguments) == 0 {
-			c.Arguments = json.RawMessage("{}")
+	}
+}
+
+// start 注册请求 ID 后再启动调用，使紧接着到达的取消也能生效。
+func (s *session) start(parent context.Context, r Request, pending *sync.WaitGroup) {
+	if r.Method == "tools/list" || r.Method == "ping" {
+		// 允许有独立期限的发现请求完成命令行探测，即使管道输入已关闭。
+		parent = context.WithoutCancel(parent)
+	}
+	ctx, cancel := context.WithCancel(parent)
+	key := requestKey(r.ID)
+	if len(r.ID) != 0 {
+		if key == "" {
+			cancel()
+			_ = s.write(reply(nil, Reply{}, -32600, "无效的 MCP 请求 ID"))
+			return
 		}
-		res := forward(c)
-		data, _ := json.Marshal(res.Value)
-		if res.Error != "" {
-			data = []byte(res.Error)
+		s.mu.Lock()
+		if s.pending[key] != nil {
+			s.mu.Unlock()
+			cancel()
+			_ = s.write(reply(r.ID, Reply{}, -32600, "MCP 请求 ID 已在使用"))
+			return
 		}
-		msg["result"] = obj{"content": []obj{{"type": "text", "text": string(data)}}, "isError": res.Error != ""}
+		s.pending[key] = cancel
+		s.mu.Unlock()
+	}
+	pending.Go(func() {
+		defer cancel()
+		res := s.respond(ctx, r)
+		if len(r.ID) != 0 && ctx.Err() == nil {
+			_ = s.write(reply(r.ID, res, 0, ""))
+		}
+		s.mu.Lock()
+		delete(s.pending, key)
+		s.mu.Unlock()
+	})
+}
+
+// cancel 只取消指定的进行中请求，JSON-RPC 通知无需回包。
+func (s *session) cancel(params json.RawMessage) {
+	var p struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if json.Unmarshal(params, &p) == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if request := s.pending[requestKey(p.RequestID)]; request != nil {
+			request()
+		}
+	}
+}
+
+// requestKey 规范化字符串 ID，保留大整数 ID 的精度和类型。
+func requestKey(id json.RawMessage) string {
+	if len(id) == 0 {
+		return ""
+	}
+	if id[0] == '"' {
+		var value string
+		if json.Unmarshal(id, &value) == nil {
+			return "string:" + value
+		}
+	}
+	if id[0] >= '0' && id[0] <= '9' || id[0] == '-' || bytes.Equal(id, []byte("null")) {
+		return string(id)
+	}
+	return ""
+}
+
+// write 串行编码结果和通知，避免并发调用交错写入同一行。
+func (s *session) write(msg any) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.err == nil {
+		s.err = s.enc.Encode(msg)
+	}
+	return s.err
+}
+
+// reply 保留上游的 JSON-RPC 错误对象与原始结果，单独报告本机或传输错误。
+func reply(id json.RawMessage, res Reply, code int, message string) obj {
+	msg := obj{"jsonrpc": "2.0", "id": id}
+	switch {
+	case code != 0:
+		msg["error"] = obj{"code": code, "message": message}
+	case len(res.RPCError) != 0:
+		msg["error"] = res.RPCError
+	case res.Error != "":
+		msg["error"] = obj{"code": -32000, "message": res.Error}
 	default:
-		return fail(-32601)
+		msg["result"] = res.Result
 	}
 	return msg
 }
 
-// Stdio 按行收发 JSON-RPC，通知不回包，标准输出禁止写日志。
-func Stdio(in io.Reader, out io.Writer) error {
-	sc := bufio.NewScanner(in)
-	sc.Buffer(nil, max)
-	enc := json.NewEncoder(out)
-	for sc.Scan() {
-		var r Request
-		if json.Unmarshal(sc.Bytes(), &r) != nil {
-			r = Request{ID: json.RawMessage("null")}
-		}
-		if msg := respond(r, Forward); msg != nil {
-			if err := enc.Encode(msg); err != nil {
-				return err
-			}
-		}
+// respond 把 Bridge 自有工具与其余 T3 方法分到独立的本机请求。
+func (s *session) respond(ctx context.Context, r Request) Reply {
+	if len(r.ID) == 0 && !strings.HasPrefix(r.Method, "notifications/") {
+		return Reply{}
 	}
-	return sc.Err()
+	switch r.Method {
+	case "ping":
+		return Reply{Result: json.RawMessage("{}")}
+	case "tools/list":
+		return s.listTools(ctx, r.Params)
+	case "tools/call":
+		return s.callTool(ctx, r.Params)
+	default:
+		return s.native(ctx, r.Method, r.Params)
+	}
 }
 
-// Decode 严格拒绝外部传递的未知属性或非对象。
+// native 转发 T3 方法及其通知，短连接只绑定当前请求的生命周期。
+func (s *session) native(ctx context.Context, method string, params json.RawMessage) Reply {
+	return exchange(ctx, s.connect, localRequest{Method: method, Params: params}, func(raw json.RawMessage) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return s.write(raw)
+	})
+}
+
+// Decode 严格拒绝 Bridge 自有工具的未知属性或非对象参数。
 func Decode(raw json.RawMessage, v any) error {
 	if !strings.HasPrefix(strings.TrimSpace(string(raw)), "{") {
 		return errors.New("参数必须为对象")

@@ -1,9 +1,8 @@
 package tasks
 
 import (
-	"context"
 	"errors"
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
+
 	"time"
 
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
@@ -66,7 +65,7 @@ func (e *Engine) Clean(now time.Time, immediate bool) error {
 		}
 		for _, j := range jobs {
 			switch j.State {
-			case "completed", "failed", "cancelled", "interrupted":
+			case "steered", "completed", "failed", "cancelled", "interrupted":
 			default:
 				protected[j.Ref] = true
 			}
@@ -82,7 +81,7 @@ func (e *Engine) Clean(now time.Time, immediate bool) error {
 				continue
 			}
 			age := now.Sub(time.Unix(current.Updated, 0))
-			if immediate || removed[j.Ref] || age >= 30*24*time.Hour {
+			if immediate || removed[j.Ref] || current.Project == "" && age >= 30*24*time.Hour {
 				removed[j.Ref] = true
 				t.Delete("operations", j.Key)
 				t.Delete("tasks", j.Ref)
@@ -99,6 +98,8 @@ func (e *Engine) Clean(now time.Time, immediate bool) error {
 			if removed[n.Notice.Ref] {
 				t.Delete("outbox", n.Notice.ID)
 			} else if stripped[n.Notice.Ref] {
+				n.Notice.Link = ""
+				n.Notice.Workspace = ""
 				n.Notice.Title = ""
 				n.Notice.Summary = ""
 				t.Put("outbox", n.Notice.ID, n)
@@ -117,27 +118,6 @@ func (e *Engine) Clean(now time.Time, immediate bool) error {
 				t.Delete("inbox", id)
 			}
 		}
-		return nil
-	})
-}
-
-// Project 只允许本地管理界面登记单个项目，外部调用只认固定别名。
-func (e *Engine) Project(ctx context.Context, root string) error {
-	var target t3.Target
-	if root != "" {
-		c, _, ready := e.clientState()
-		if !ready {
-			return errors.New("请先连接 T3")
-		}
-		var err error
-		target, err = c.ResolveProject(ctx, root)
-		if err != nil {
-			return err
-		}
-	}
-	return e.Configure(func(c *Config) error {
-		c.Project, c.Base, c.Remote, c.Root = target.ID, target.Base, target.Remote, target.Root
-		c.Alias = "personal"
 		return nil
 	})
 }
