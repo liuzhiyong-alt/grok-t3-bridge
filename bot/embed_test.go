@@ -22,3 +22,25 @@ func TestPortableSkill(t *testing.T) {
 		}
 	}
 }
+
+// TestSeparateGuides 确保个人资料、技能描述和按需查阅的指南可独立复制。
+func TestSeparateGuides(t *testing.T) {
+	skill, err := Text("skill")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"chief", "description", "tutu-stack"} {
+		text, err := Text(name)
+		if err != nil || strings.TrimSpace(text) == "" {
+			t.Fatalf("缺少独立模板 %s: %v", name, err)
+		}
+		if strings.Contains(skill, strings.TrimSpace(text)) {
+			t.Errorf("不应把 %s 拼入协作正文", name)
+		}
+	}
+	guide, _ := Text("tutu-stack")
+	source, err := Templates.ReadFile("references/tutu-stack.md")
+	if err != nil || guide != string(source) {
+		t.Fatal("独立参考资料与上传文件不一致")
+	}
+}

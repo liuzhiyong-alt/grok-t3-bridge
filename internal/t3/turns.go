@@ -30,6 +30,7 @@ type Request struct {
 type Result struct {
 	State, Text, ResultRun string
 	Questions              []string
+	EnvironmentID          string
 }
 
 // ErrTaken 表示 T3 返回的目标与已确认的绑定不一致，或目标当前无法续做。

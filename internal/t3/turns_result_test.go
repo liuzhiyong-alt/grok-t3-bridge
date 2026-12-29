@@ -2,6 +2,7 @@ package t3
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"testing"
@@ -129,5 +130,73 @@ func TestWaitingWithOnlyCount(t *testing.T) {
 		if err != nil || r.State != "waiting" || !reflect.DeepEqual(r.Questions, ids) {
 			t.Fatal(r, err)
 		}
+	}
+}
+
+// TestReadQuestionPreservesStructure 验证按环境、原会话和请求读取所有原始字段与数值。
+func TestReadQuestionPreservesStructure(t *testing.T) {
+	const questions = `[{"id":"main","question":"原问题","options":[{"label":"  A  ","description":"原说明"}],"selection":{"mode":"multiple"}},{"id":"extra","freeText":true}]`
+	c := turnsClient(t, func(name string, args object) object {
+		if name != "t3_pending_request" || args["action"] != "read" ||
+			args["threadId"] != "owner" || args["requestId"] != "card" || args["environmentId"] != "remote" {
+			t.Errorf("补读原卡使用了错误的定位字段：%s %#v", name, args)
+		}
+		return object{"requestId": "card", "questions": json.RawMessage(questions), "future": json.RawMessage(`{"limit":9007199254740993,"opaque":null}`)}
+	})
+	raw, err := c.ReadQuestion(context.Background(), Binding{ThreadID: "owner", Link: "t3-thread://v2/remote/owner"}, "card")
+	var fields map[string]json.RawMessage
+	if err != nil || json.Unmarshal(raw, &fields) != nil || string(fields["questions"]) != questions ||
+		string(fields["future"]) != `{"limit":9007199254740993,"opaque":null}` {
+		t.Fatalf("原始问题对象被转换或裁剪：%s，%v", raw, err)
+	}
+}
+
+// TestWaitingDoesNotListAnotherRun 核对历史等待轮次时不能借用当前轮次的请求列表。
+func TestWaitingDoesNotListAnotherRun(t *testing.T) {
+	c := turnsClient(t, func(name string, _ object) object {
+		switch name {
+		case "t3_thread_wait":
+			return object{"threadId": "owner", "runId": "old", "status": "waiting"}
+		case "t3_thread_read":
+			return object{"thread": object{"threadId": "owner", "activeRunId": "new", "pendingRequestCount": 1}}
+		default:
+			t.Errorf("尝试列出其他轮次的问题：%s", name)
+			return nil
+		}
+	})
+	r, err := c.Resolve(context.Background(), Binding{ThreadID: "owner", RunID: "old"})
+	if err != nil || r.State != "waiting" || len(r.Questions) != 0 {
+		t.Fatalf("历史轮次等待状态串卡：%+v，%v", r, err)
+	}
+}
+
+// TestSettledRunWinsOverQuestionSnapshot 会话先前仍在等答时，随后读到的最终结果优先。
+func TestSettledRunWinsOverQuestionSnapshot(t *testing.T) {
+	c := turnsClient(t, func(name string, args object) object {
+		if name == "t3_thread_wait" {
+			return object{"threadId": "th", "runId": "r", "status": "completed"}
+		}
+		return object{
+			"thread": object{"threadId": "th", "activeRunId": "r", "pendingQuestionRequestIds": []string{"obsolete"}},
+			"items":  []object{{"type": "assistant_message", "runId": "r", "text": "已答"}},
+		}
+	})
+	r, err := c.Resolve(context.Background(), Binding{ThreadID: "th", RunID: "r"})
+	if err != nil || r.State != "completed" || r.Text != "已答" || len(r.Questions) != 0 {
+		t.Fatal(r, err)
+	}
+}
+
+// TestExplicitEmptyQuestionsWins 最新 wait 明确表示无题时，不采用上一次线程快照里的旧卡。
+func TestExplicitEmptyQuestionsWins(t *testing.T) {
+	c := turnsClient(t, func(name string, args object) object {
+		if name == "t3_thread_wait" {
+			return object{"threadId": "th", "runId": "r", "status": "running", "timedOut": true, "pendingQuestionRequestIds": []string{}}
+		}
+		return object{"thread": object{"threadId": "th", "activeRunId": "r", "pendingQuestionRequestIds": []string{"old"}}}
+	})
+	r, err := c.Resolve(context.Background(), Binding{ThreadID: "th", RunID: "r"})
+	if err != nil || r.State != "running" || len(r.Questions) != 0 {
+		t.Fatal(r, err)
 	}
 }

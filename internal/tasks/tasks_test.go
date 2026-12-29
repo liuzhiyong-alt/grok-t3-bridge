@@ -164,7 +164,7 @@ func TestParallel(t *testing.T) {
 		t.Fatal("追问绑定错误")
 	}
 	e.Configure(func(c *Config) error { c.Summary = false; return nil })
-	n, ok := e.take("test", time.Now().Unix())
+	n, ok := e.take(context.Background(), "test", time.Now().Unix(), nil)
 	if !ok || n.Notice.Summary != "" || n.Notice.Title != "" {
 		t.Fatal("未收紧权限")
 	}

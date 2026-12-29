@@ -11,10 +11,13 @@ import (
 //go:embed *.md references/*.md
 var Templates embed.FS
 
-// Text 把协作规则和参考资料合并为可以直接粘贴到私人 Skill 的正文。
+// Text 仅为私人 Skill 合并工作区和模型规则，其余模板按各自的使用位置独立提供。
 func Text(name string) (string, error) {
 	files := []string{name + ".md"}
-	if name == "skill" {
+	switch name {
+	case "tutu-stack":
+		files = []string{"references/tutu-stack.md"}
+	case "skill":
 		files = append(files, "references/workspace.md", "references/models.md")
 	}
 	var parts []string

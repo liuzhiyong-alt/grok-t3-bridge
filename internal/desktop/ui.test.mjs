@@ -140,3 +140,16 @@ test("仅已校验的更新提供安装动作", async () => {
   assert.match(elements.main.innerHTML, /准备工作区.*<button disabled>安装并重启<\/button>/);
   assert.doesNotMatch(elements.main.innerHTML, /data-value="install"/);
 });
+
+// 分别复制角色、技能描述、正文、记忆、资料和回调规则，避免覆盖不同的 Grok 字段。
+test("设置中的协作模板分别复制，说明完整通知会发送问题原文", async () => {
+  const { elements, calls, click } = await loadWindow({ Config: { Summary: true } });
+  await click({ page: "setup" });
+  const view = elements.main.innerHTML;
+  assert.match(view, /问题原文/);
+  for (const value of ["chief", "description", "skill", "memory", "tutu-stack", "routine"]) {
+    assert.ok(view.includes(`data-action="copy" data-value="${value}"`), value);
+    await click({ action: "copy", value });
+    assert.deepEqual(calls.at(-1), { Action: "copy", Value: value });
+  }
+});

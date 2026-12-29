@@ -37,7 +37,7 @@ func (c *Client) Valid() bool { return c.Expires == 0 || time.Now().Unix() < c.E
 type Event struct {
 	Cursor, Name, EventID string
 	Truncated             bool
-	Data                  struct{ ThreadID, RunID, RequestID string }
+	Data                  struct{ ThreadID, RunID, RequestID, EnvironmentID string }
 }
 
 // Stream 从已提交游标收取一种里程碑。心跳超时后断开，交由调用者恢复。

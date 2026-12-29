@@ -17,28 +17,30 @@ import (
 
 type Route struct{ URL, Secret, ID string }
 type Notice struct {
-	Error       string   `json:"error,omitempty"`
-	Thread      string   `json:"thread_id,omitempty"`
-	Environment string   `json:"environment_id,omitempty"`
-	Run         string   `json:"run_id,omitempty"`
-	ResultRun   string   `json:"result_run_id,omitempty"`
-	Questions   []string `json:"question_ids,omitempty"`
-	Fetch       bool     `json:"fetch_result,omitempty"`
-	Link        string   `json:"link,omitempty"`
-	Workspace   string   `json:"workspace,omitempty"`
-	Schema      string   `json:"schema"`
-	ID          string   `json:"delivery_id"`
-	Ref         string   `json:"task_ref"`
-	Revision    int      `json:"revision"`
-	Kind        string   `json:"kind"`
-	Title       string   `json:"title,omitempty"`
-	Summary     string   `json:"summary,omitempty"`
+	Error          string                     `json:"error,omitempty"`
+	Thread         string                     `json:"thread_id,omitempty"`
+	Environment    string                     `json:"environment_id,omitempty"`
+	Run            string                     `json:"run_id,omitempty"`
+	ResultRun      string                     `json:"result_run_id,omitempty"`
+	Questions      []string                   `json:"question_ids,omitempty"`
+	QuestionBodies map[string]json.RawMessage `json:"questions,omitempty"`
+	Fetch          bool                       `json:"fetch_result,omitempty"`
+	Link           string                     `json:"link,omitempty"`
+	Workspace      string                     `json:"workspace,omitempty"`
+	Schema         string                     `json:"schema"`
+	ID             string                     `json:"delivery_id"`
+	Ref            string                     `json:"task_ref"`
+	Revision       int                        `json:"revision"`
+	Kind           string                     `json:"kind"`
+	Title          string                     `json:"title,omitempty"`
+	Summary        string                     `json:"summary,omitempty"`
 }
 type Entry struct {
-	Notice       Notice
-	Route, State string
-	Attempts     int
-	Due          int64
+	Notice          Notice
+	UnreadQuestions []string `json:",omitempty"` // 已入队且尚未读取的原卡。
+	Route, State    string
+	Attempts        int
+	Due             int64
 }
 
 var hookPath = regexp.MustCompile(`^/automations/webhook/[a-zA-Z0-9_-]+$`)
@@ -53,12 +55,20 @@ func (r Route) Valid() bool {
 	return u.Host == "api2.cursor.sh" && hookPath.MatchString(u.Path)
 }
 
-// Send 只有明确拒绝过大载荷时才改发原结果索引，超时不重复唤醒。
+// Send 只有明确拒绝过大载荷时才改发原结果或原卡索引，超时不重复唤醒。
 func (r Route) Send(ctx context.Context, n Notice) (string, int64) {
+	return r.SendChecked(ctx, n, nil)
+}
+
+// SendChecked 仅在首次请求被明确拒收后调用检查函数，避免补发已解决的问题。
+func (r Route) SendChecked(ctx context.Context, n Notice, canRetry func() bool) (string, int64) {
 	if !r.Valid() {
 		return "blocked", 0
 	}
-	data, _ := json.Marshal(n)
+	data, e := json.Marshal(n)
+	if e != nil {
+		return "blocked", 0
+	}
 	req, e := http.NewRequestWithContext(ctx, "POST", r.URL, bytes.NewReader(data))
 	if e != nil {
 		return "blocked", 0
@@ -80,7 +90,14 @@ func (r Route) Send(ctx context.Context, n Notice) (string, int64) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusRequestEntityTooLarge && !n.Fetch {
-		n.Summary, n.Title, n.Workspace, n.Error, n.Fetch = "", "", "", "", true
+		if canRetry != nil && !canRetry() {
+			return "withdrawn", 0
+		}
+		// 问题卡按原请求定位，保留任务标题及会话信息供例程回查。
+		if len(n.QuestionBodies) == 0 {
+			n.Title, n.Workspace = "", ""
+		}
+		n.Summary, n.Error, n.Fetch, n.QuestionBodies = "", "", true, nil
 		return r.Send(ctx, n)
 	}
 	return classify(resp.StatusCode, resp.Header.Get("Retry-After"), time.Now())

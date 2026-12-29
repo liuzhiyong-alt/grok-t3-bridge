@@ -151,20 +151,24 @@ function setup(s, c, connection) {
       '<div class="row"><div><p>在 Grok Bot 的「连接应用」添加自定义连接器，选择「命令 → 这台电脑」。粘贴下方路径，' +
       (data.windows ? "参数填写 --mcp。" : "参数留空。") +
       '</p><code>' + esc(data.command) + '</code><div class="actions">' +
-      btn("copy", "复制命令") + btn("copy", "复制 Skill", "skill") + btn("copy", "复制记忆模板", "memory") +
+      btn("copy", "复制命令") + "</div></div></div>" +
+      '<div class="row"><div><strong>个人 Bot</strong><p>把描述和正文分别填入「T3 任务协作」。角色和记忆可按需合并，tutu-stack.md 单独作为参考资料。</p><div class="actions">' +
+      btn("copy", "复制角色", "chief") + btn("copy", "复制记忆模板", "memory") +
+      btn("copy", "复制 Skill 描述", "description") + btn("copy", "复制 Skill", "skill") +
+      btn("copy", "复制参考资料", "tutu-stack") +
       "</div></div></div>"
     ) +
     "<h2>结果通知</h2>" +
     group(
       '<div class="row"><div><strong>' + (c.Route ? "通知路由已验证" : "通知路由未配置") +
-      '</strong><p>将例程指令发送给个人 Bot。在例程详情复制地址和密钥。收到测试消息后输入校验码。</p><div class="actions">' +
+      '</strong><p>请个人 Bot 创建 Webhook 例程或更新原指令。首次配置时复制地址和密钥，收到试发消息后输入校验码。</p><div class="actions">' +
       btn("copy", "复制例程指令", "routine") +
       btn("route", c.Route ? "更换并验证" : "配置并试发") +
       '<input id="verify" aria-label="聊天校验码" placeholder="聊天校验码" size="10" maxlength="8">' +
       btn("verify", "验证") + "</div></div></div>" +
       row("暂停通知", c.QueryOnly ? "通知已停用，可在这里恢复。" : "暂停期间保留待发通知。",
         btn("quiet", noticePaused ? "恢复通知" : "暂停通知")) +
-      row("通知内容", c.Summary ? "发送 T3 最终回复原文、问题标识和会话链接到个人 Grok 云端" : "仅发送状态",
+      row("通知内容", c.Summary ? "发送 T3 最终回复、问题原文与标识、会话链接到个人 Grok 云端" : "仅发送状态",
         btn("summary", c.Summary ? "仅发送状态" : "发送完整回复"))
     ) +
     updatePanel(data.update, data.updateBlocked)

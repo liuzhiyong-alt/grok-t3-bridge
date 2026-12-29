@@ -92,3 +92,39 @@ func TestPayloadRejected(t *testing.T) {
 		t.Fatal(got, calls)
 	}
 }
+
+// TestQuestionPayloadRejected 验证超大问题卡只回退一次，并保留原请求与会话定位。
+func TestQuestionPayloadRejected(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	r := Route{URL: "https://api2.cursor.sh/automations/webhook/test", Secret: "example", ID: "test"}
+	n := Notice{
+		Schema: "bridge.notice.v1", ID: "delivery", Ref: "ref", Revision: 3, Kind: "waiting",
+		Environment: "mac", Thread: "thread", Run: "run", Title: "选项确认", Link: "t3-thread://v2/mac/thread",
+		Questions: []string{"card"}, QuestionBodies: map[string]json.RawMessage{"card": json.RawMessage(`{"questions":[{"id":"q","options":["A","B"]}]}`)},
+	}
+	calls := 0
+	http.DefaultTransport = transportFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		var got Notice
+		if err := json.NewDecoder(req.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Schema != n.Schema || got.ID != n.ID || got.Ref != n.Ref || got.Revision != n.Revision ||
+			got.Thread != n.Thread || got.Environment != n.Environment || got.Run != n.Run || got.Link != n.Link ||
+			got.Title != n.Title || len(got.Questions) != 1 || got.Questions[0] != n.Questions[0] {
+			t.Fatalf("原卡定位字段丢失：%+v", got)
+		}
+		if calls == 1 {
+			if string(got.QuestionBodies["card"]) != string(n.QuestionBodies["card"]) || got.Fetch {
+				t.Fatal("首次请求未携带完整原卡")
+			}
+		} else if len(got.QuestionBodies) != 0 || !got.Fetch {
+			t.Fatal("413 回退仍携带问题正文")
+		}
+		return &http.Response{StatusCode: http.StatusRequestEntityTooLarge, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})
+	if state, _ := r.Send(context.Background(), n); state != "blocked" || calls != 2 {
+		t.Fatalf("超大问题卡回退次数错误：%s，%d", state, calls)
+	}
+}
