@@ -92,7 +92,7 @@ func (e *Engine) observe(params, result json.RawMessage) error {
 	}
 	// 原生工具可能返回项目当前分支，它并不表示 Bridge 创建了独立工作树。
 	b.Branch = ""
-	_, err := e.trackRun(b, call.Arguments.Title, call.Arguments.Scratch)
+	_, err := e.registerRun(b, call.Arguments.Title, registration{scratch: call.Arguments.Scratch, launch: call.Name == "t3_thread_launch"})
 	return err
 }
 
@@ -108,16 +108,22 @@ func (e *Engine) trackExisting(in Input) (View, error) {
 	if err != nil {
 		return View{}, err
 	}
-	return e.track(b, in.Title)
+	return e.registerRun(b, in.Title, registration{watch: in.RunID == "", single: in.RunID != ""})
 }
 
 // track 在同一个事务内核对已有轮次，重试、运行中补充和手动跟踪共用记录。
 func (e *Engine) track(b t3.Binding, title string) (View, error) {
-	return e.trackRun(b, title, false)
+	return e.registerRun(b, title, registration{watch: true})
 }
 
-// trackRun 即使 Scratch 回执包含 T3 内部项目 ID，也把它归入临时任务。
-func (e *Engine) trackRun(b t3.Binding, title string, scratch bool) (View, error) {
+// registration 区分主动关注、原生启动、单轮补查和事件驱动的续接。
+type registration struct {
+	scratch, launch, watch, single bool
+	afterKey                       string
+}
+
+// registerRun 合并原生回执和关注补查。自动发现的轮次必须仍接在原任务后面。
+func (e *Engine) registerRun(b t3.Binding, title string, opt registration) (View, error) {
 	if b.ThreadID == "" || b.RunID == "" {
 		return View{}, errors.New("没有可跟踪的执行轮次")
 	}
@@ -137,15 +143,28 @@ func (e *Engine) trackRun(b t3.Binding, title string, scratch bool) (View, error
 				continue
 			}
 			if item.Binding.RunID == b.RunID || item.ResultRun == b.RunID {
+				if opt.watch {
+					t.Put("following", item.Ref, follow{Ref: item.Ref})
+				}
 				v = visible(t, item, c)
 				return nil
 			}
-			previous = item
+			if !item.SingleRun {
+				previous = item
+			}
 		}
+		if opt.afterKey != "" && (previous.Key != opt.afterKey || !follows(t, previous.Ref)) {
+			return nil
+		}
+		// 补查某个指定轮次不应挤掉正在跟进的最新执行。
 		j := newJob(c, title)
+		j.SingleRun = opt.single && previous.Key != ""
+		scratch := opt.scratch
 		if previous.Ref != "" {
-			if current, ok := latest(t, previous.Ref); ok && current.Key == previous.Key {
+			if current, ok := latest(t, previous.Ref); ok && current.Key == previous.Key && !j.SingleRun {
 				j.Ref, j.Revision = previous.Ref, previous.Revision+1
+			} else if opt.afterKey != "" {
+				return nil
 			}
 			scratch = scratch || previous.Scratch
 			if j.Title == "" {
@@ -172,6 +191,9 @@ func (e *Engine) trackRun(b t3.Binding, title string, scratch bool) (View, error
 		j.Workspace = workspaceForProject(t, j.Project)
 		t.Put("operations", j.Key, j)
 		t.Put("tasks", j.Ref, j.Key)
+		if opt.watch || opt.launch {
+			t.Put("following", j.Ref, follow{Ref: j.Ref})
+		}
 		v = visible(t, j, c)
 		return nil
 	})

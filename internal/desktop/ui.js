@@ -151,7 +151,7 @@ function setup(s, c, connection) {
       '<div class="row"><div><p>在 Grok Bot 的「连接应用」添加自定义连接器，选择「命令 → 这台电脑」。粘贴下方路径，' +
       (data.windows ? "参数填写 --mcp。" : "参数留空。") +
       '</p><code>' + esc(data.command) + '</code><div class="actions">' +
-      btn("copy", "复制命令") + btn("copy", "复制 Skill", "skill") +
+      btn("copy", "复制命令") + btn("copy", "复制 Skill", "skill") + btn("copy", "复制记忆模板", "memory") +
       "</div></div></div>"
     ) +
     "<h2>结果通知</h2>" +
@@ -164,8 +164,8 @@ function setup(s, c, connection) {
       btn("verify", "验证") + "</div></div></div>" +
       row("暂停通知", c.QueryOnly ? "通知已停用，可在这里恢复。" : "暂停期间保留待发通知。",
         btn("quiet", noticePaused ? "恢复通知" : "暂停通知")) +
-      row("通知内容", c.Summary ? "状态、标题、简短结论和原会话链接" : "仅发送状态",
-        btn("summary", c.Summary ? "仅发送状态" : "附上简短结论"))
+      row("通知内容", c.Summary ? "发送 T3 最终回复原文、问题标识和会话链接到个人 Grok 云端" : "仅发送状态",
+        btn("summary", c.Summary ? "仅发送状态" : "发送完整回复"))
     ) +
     updatePanel(data.update, data.updateBlocked)
   );
@@ -190,7 +190,7 @@ function render() {
     (data.update.new_version && !data.update.dismissed ? " · 有新版本" : " · 本机") + "</small>";
   let html = "";
   if (page === "setup") html = setup(s, c, connection);
-  if (page === "tasks") html = taskRows(jobs, c, expanded, connection);
+  if (page === "tasks") html = taskRows(jobs, c, expanded, connection, s.Following);
   if (page === "delivery") html = deliveryRows(notices);
   if (page === "diagnose") html = diagnostics(s, c, connection);
   $("main").innerHTML = html;
@@ -228,7 +228,7 @@ function needsAttention(state) {
 }
 
 // 每条任务显示本轮状态和实际模型，原会话入口无需展开详情。
-function taskRow(j, g, expanded) {
+function taskRow(j, g, expanded, followed) {
   const b = j.Binding;
   const model = b.ModelSelection?.model ? b.ModelSelection : j.Model;
   const state = labels[j.State] || j.State;
@@ -241,18 +241,19 @@ function taskRow(j, g, expanded) {
     "</p><code>" + esc(b.ThreadID) + "<br>" + esc(b.RunID) + "</code></details>" +
     '<div class="task-actions">' +
     (b.ThreadID && (b.Link || b.EnvironmentID) ? btn("open", "打开原会话", j.Key) : "") +
+    (followed ? btn("unwatch", "取消关注", j.Ref) : "") +
     (needsAttention(j.State) || j.State === "running" ? btn("recheck", "重新核对", j.Key) : "") +
     "</div></div>";
 }
 
 // 任务中心默认打开，授权和断流提示保留已跟踪任务的入口。
-function taskRows(jobs, c, expanded, connection) {
+function taskRows(jobs, c, expanded, connection, following = {}) {
   const dispatch = c.Pause ? "新派单已暂停" : connection.available ? "可接收新派单" : "连接后可派单";
   const cards = [...taskGroups(jobs)].map((g) =>
     '<section data-task-group><header class="task-group"><div><h2>' + esc(g.name || g.fallback) + "</h2>" +
     (g.root ? "<p>" + esc([g.root, g.branch].filter(Boolean).join(" · ")) + "</p>" : "") +
     '</div>' + (g.pending ? tag("待处理 " + g.pending) : "") + "</header>" +
-    g.jobs.map((j) => taskRow(j, g, expanded)).join("") + "</section>",
+    g.jobs.map((j) => taskRow(j, g, expanded, following[j.Key])).join("") + "</section>",
   ).join("");
   return (
     "<h1>任务中心</h1>" +

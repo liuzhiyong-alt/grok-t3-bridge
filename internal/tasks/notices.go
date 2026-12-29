@@ -45,9 +45,11 @@ func enqueue(t *store.Tx, j Job) {
 	n := delivery.Notice{Schema: "bridge.notice.v1", ID: id, Ref: j.Ref, Revision: j.Revision, Kind: j.State}
 	if j.Allowed && config(t).Summary {
 		n.Link = j.Binding.Link
-		n.Workspace = delivery.Safe(j.Workspace.Name, 70)
-		n.Title = delivery.Safe(j.Title, 70)
-		n.Summary = j.Summary
+		n.Thread, n.Environment = j.Binding.ThreadID, j.Binding.EnvironmentID
+		n.Run, n.ResultRun, n.Questions = j.Binding.RunID, j.ResultRun, j.Questions
+		n.Workspace = j.Workspace.Name
+		n.Title = j.Title
+		n.Summary, n.Error = j.Summary, j.Error
 	}
 	t.Put("outbox", id, delivery.Entry{Notice: n, Route: j.Route, State: "pending"})
 }
@@ -101,10 +103,7 @@ func (e *Engine) take(route string, now int64) (delivery.Entry, bool) {
 				continue
 			}
 			if !c.Summary || !j.Allowed {
-				n.Notice.Link = ""
-				n.Notice.Workspace = ""
-				n.Notice.Title = ""
-				n.Notice.Summary = ""
+				n.Notice.StatusOnly()
 			}
 			n.State = "sending"
 			n.Attempts++

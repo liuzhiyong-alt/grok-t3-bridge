@@ -63,9 +63,16 @@ jobs:
           files=(grok-t3-bridge-darwin-arm64.dmg grok-t3-bridge-darwin-arm64.zip grok-t3-bridge-windows-amd64.exe)
           sha256sum "${files[@]}" > SHA256SUMS
           cat > notes.md <<'NOTES'
-          送信鸽图标现已用于侧边栏和菜单栏。圆点表示有待处理任务，感叹号表示连接异常。
+          可以在 Grok Bot 交代任务，直接进 T3 Code 补充条件，再回到 Grok 继续原会话。
 
-          macOS 将 T3 授权和 Webhook 迁入本机加密数据库，日常启动只读取一次主密钥。首次升级可能仍需多次批准钥匙串访问。迁移后降级到旧版需要重新配置连接。已安装用户可直接在应用内检查更新。
+          - 通过 Bridge 新建并执行的会话会持续关注。已有会话可主动加入，任务中心可以取消关注。
+          - Grok 可以核对并回答 T3 的原生问题卡。权限审批仍在 T3 处理。
+          - 完整回复模式会把最终回复原文、路径和链接发到个人 Grok 云端。可在「连接与设置」选择仅发送状态。Webhook 明确拒收过长正文时改送索引，供 Grok 回查原文。
+          - 支持续接远端同名需求分支。新版协作 Skill 包含需求工作区和选模说明。
+
+          ### 升级
+
+          正式版可在应用内检查更新。开发版请手动替换。保留原安装路径和配置，刷新 Grok 连接器工具列表，更新已有的「T3 任务协作」Skill 和 Webhook 例程说明，无需重建例程。
 
           - Apple Silicon Mac 请下载 DMG。先退出旧版，拖到原安装位置。ZIP 供应用内更新使用。个人版使用临时签名，未经 Apple 公证，升级时可能需要再次授权钥匙串。
           - Windows x64 请将 EXE 放在固定的可写目录，连接器参数填 `--mcp`。需要 WebView2。Windows 版未做双端真机联调。

@@ -185,19 +185,19 @@ func TestWorkspaceRetry(t *testing.T) {
 	}
 }
 
-// TestNoImplicitSummary 没有标注公开摘要的回复只通知状态，不拿普通短正文替代摘要。
-func TestNoImplicitSummary(t *testing.T) {
+// TestOriginalReply 对普通正文和技术信息保留全部换行和路径。
+func TestOriginalReply(t *testing.T) {
 	e, _ := testEngine(t)
 	submit(t, e, "private")
 	j, _ := e.claim(nil, true)
 	if err := e.DB.Update(func(tx *store.Tx) error {
-		apply(tx, &j, t3.Result{State: "completed", Text: "内部人员名单"}, time.Now().Unix())
+		apply(tx, &j, t3.Result{State: "completed", Text: "  文件 /tmp/方案.md\nvar id=1234567890\n"}, time.Now().Unix())
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	s, _ := e.Status()
-	if len(s.Notices) != 1 || s.Notices[0].Notice.Summary != "" {
-		t.Fatal("正文误作公开摘要")
+	if len(s.Notices) != 1 || s.Notices[0].Notice.Summary != "  文件 /tmp/方案.md\nvar id=1234567890\n" {
+		t.Fatal("最终回复未原样回传")
 	}
 }

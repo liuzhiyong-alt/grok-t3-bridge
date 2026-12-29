@@ -114,7 +114,7 @@ func addWorkspaceWorktree(ctx context.Context, repo workspaceRepo, branch, base 
 		if !errors.As(err, &exited) || exited.ExitCode() != 1 {
 			return fmt.Errorf("核对仓库 %q 的分支 %q: %w", repo.source, branch, err)
 		}
-		commit, err := workspaceBaseCommit(ctx, repo.source, base)
+		commit, err := workspaceBaseCommit(ctx, repo.source, base, branch)
 		if err != nil {
 			return fmt.Errorf("确定仓库 %q 的基线: %w", repo.source, err)
 		}
@@ -135,8 +135,8 @@ func addWorkspaceWorktree(ctx context.Context, repo workspaceRepo, branch, base 
 	return nil
 }
 
-// workspaceBaseCommit 解析新分支的起点，默认基线使用远端当前 HEAD 指向的分支。
-func workspaceBaseCommit(ctx context.Context, repo, base string) (string, error) {
+// workspaceBaseCommit 解析新分支的起点，无显式基线时优先续接远端需求分支。
+func workspaceBaseCommit(ctx context.Context, repo, base, demand string) (string, error) {
 	remoteOutput, err := workspaceGit(ctx, repo, "remote")
 	if err != nil {
 		return "", err
@@ -169,7 +169,7 @@ func workspaceBaseCommit(ctx context.Context, repo, base string) (string, error)
 		return "", fmt.Errorf("找不到指定的 Git 基线 %q", base)
 	}
 	if remote != "" {
-		return remoteWorkspaceBase(ctx, repo, remote)
+		return remoteWorkspaceBase(ctx, repo, remote, demand)
 	}
 	if len(remotes) != 0 {
 		return "", errors.New("存在多个远端且没有 origin，请指定 Git 基线")
@@ -180,26 +180,34 @@ func workspaceBaseCommit(ctx context.Context, repo, base string) (string, error)
 	return "", errors.New("无法确定本地主干，请指定 Git 基线")
 }
 
-// remoteWorkspaceBase 读取并更新实际默认分支，避开本地可能已过期的远端 HEAD 和共享 FETCH_HEAD。
-func remoteWorkspaceBase(ctx context.Context, repo, remote string) (string, error) {
-	out, err := workspaceGit(ctx, repo, "ls-remote", "--symref", "--", remote, "HEAD")
+// remoteWorkspaceBase 优先续接跨设备推送的需求，只有远端无此分支时才从最新主干开始。
+func remoteWorkspaceBase(ctx context.Context, repo, remote, demand string) (string, error) {
+	wanted := "refs/heads/" + demand
+	out, err := workspaceGit(ctx, repo, "ls-remote", "--symref", "--", remote, "HEAD", wanted)
 	if err != nil {
-		return "", fmt.Errorf("读取远端 %q 的 HEAD: %w", remote, err)
+		return "", fmt.Errorf("读取远端 %q 的需求分支与主干: %w", remote, err)
 	}
+	// 只接受完整引用相等的分支，避免 Git 后缀匹配选错基线。
+	var ref string
 	for _, line := range strings.Split(out, "\n") {
 		left, right, _ := strings.Cut(line, "\t")
-		ref, ok := strings.CutPrefix(left, "ref: ")
-		branch, isBranch := strings.CutPrefix(ref, "refs/heads/")
-		if right != "HEAD" || !ok || !isBranch {
-			continue
+		if right == wanted {
+			ref = wanted
+			break
 		}
-		tracking := "refs/remotes/" + remote + "/" + branch
-		if _, err := workspaceGit(ctx, repo, "fetch", "--no-tags", "--no-write-fetch-head", "--", remote, "+"+ref+":"+tracking); err != nil {
-			return "", fmt.Errorf("更新远端默认分支 %q: %w", remote+"/"+branch, err)
+		if right == "HEAD" && strings.HasPrefix(left, "ref: refs/heads/") {
+			ref = strings.TrimPrefix(left, "ref: ")
 		}
-		return workspaceCommit(ctx, repo, tracking)
 	}
-	return "", fmt.Errorf("无法确定远端 %q 的默认分支，请指定 Git 基线", remote)
+	if ref == "" {
+		return "", fmt.Errorf("无法确定远端 %q 的默认分支，请指定 Git 基线", remote)
+	}
+	// 单独更新远程跟踪引用，不覆盖共享 FETCH_HEAD。
+	tracking := "refs/remotes/" + remote + "/" + strings.TrimPrefix(ref, "refs/heads/")
+	if _, err := workspaceGit(ctx, repo, "fetch", "--no-tags", "--no-write-fetch-head", "--", remote, "+"+ref+":"+tracking); err != nil {
+		return "", fmt.Errorf("更新远端引用 %q: %w", ref, err)
+	}
+	return workspaceCommit(ctx, repo, tracking)
 }
 
 // localWorkspaceBase 按旧入口的约定查找无远端仓库的本地主干。

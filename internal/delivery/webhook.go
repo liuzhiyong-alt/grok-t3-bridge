@@ -1,4 +1,4 @@
-// Package delivery 将经过筛选的单条事件发送给用户验证过的 Grok 例程。
+// Package delivery 将已登记的单条事件发送给用户验证过的 Grok 例程。
 package delivery
 
 import (
@@ -6,25 +6,33 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
-	"unicode/utf8"
 )
 
 type Route struct{ URL, Secret, ID string }
 type Notice struct {
-	Link      string `json:"link,omitempty"`
-	Workspace string `json:"workspace,omitempty"`
-	Schema    string `json:"schema"`
-	ID        string `json:"delivery_id"`
-	Ref       string `json:"task_ref"`
-	Revision  int    `json:"revision"`
-	Kind      string `json:"kind"`
-	Title     string `json:"title,omitempty"`
-	Summary   string `json:"summary,omitempty"`
+	Error       string   `json:"error,omitempty"`
+	Thread      string   `json:"thread_id,omitempty"`
+	Environment string   `json:"environment_id,omitempty"`
+	Run         string   `json:"run_id,omitempty"`
+	ResultRun   string   `json:"result_run_id,omitempty"`
+	Questions   []string `json:"question_ids,omitempty"`
+	Fetch       bool     `json:"fetch_result,omitempty"`
+	Link        string   `json:"link,omitempty"`
+	Workspace   string   `json:"workspace,omitempty"`
+	Schema      string   `json:"schema"`
+	ID          string   `json:"delivery_id"`
+	Ref         string   `json:"task_ref"`
+	Revision    int      `json:"revision"`
+	Kind        string   `json:"kind"`
+	Title       string   `json:"title,omitempty"`
+	Summary     string   `json:"summary,omitempty"`
 }
 type Entry struct {
 	Notice       Notice
@@ -34,26 +42,6 @@ type Entry struct {
 }
 
 var hookPath = regexp.MustCompile(`^/automations/webhook/[a-zA-Z0-9_-]+$`)
-var sensitive = regexp.MustCompile("(?i)(password|bearer|api.?key|secret|token|密码|密钥|凭据|私钥|令牌|授权码|[a-zA-Z0-9_=-]{24}|[0-9]{9}|[./\\\\\\x60@~]|[[:cntrl:]])")
-
-// Safe 对无法明确放行的字段不截断，直接留空。
-func Safe(s string, max int) string {
-	s = strings.TrimSpace(s)
-	if !utf8.ValidString(s) || utf8.RuneCountInString(s) > max || sensitive.MatchString(s) {
-		return ""
-	}
-	return s
-}
-
-// Summary 只接受明确标注的末行摘要。
-func Summary(text string) string {
-	lines := strings.Split(strings.TrimSpace(text), "\n")
-	s, ok := strings.CutPrefix(strings.TrimSpace(lines[len(lines)-1]), "公开摘要：")
-	if !ok {
-		return ""
-	}
-	return Safe(s, 300)
-}
 
 // Valid 限制出站主机、路径与传输方式，不接受任意回调地址。
 func (r Route) Valid() bool {
@@ -65,7 +53,7 @@ func (r Route) Valid() bool {
 	return u.Host == "api2.cursor.sh" && hookPath.MatchString(u.Path)
 }
 
-// Send 只发送一次，超时或网关错误无法证明未受理，保留给用户判断。
+// Send 只有明确拒绝过大载荷时才改发原结果索引，超时不重复唤醒。
 func (r Route) Send(ctx context.Context, n Notice) (string, int64) {
 	if !r.Valid() {
 		return "blocked", 0
@@ -77,12 +65,24 @@ func (r Route) Send(ctx context.Context, n Notice) (string, int64) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+r.Secret)
-	c := http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	// 实测冷连接在取得连接前就可能超过 15 秒。此时请求尚未发出，可安全重试。
+	var connected atomic.Bool
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
+	req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
+	c := http.Client{Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, e := c.Do(req)
 	if e != nil {
+		if !connected.Load() {
+			return "retry", 0
+		}
+		// 已取得连接后无法证明对方没收到请求，继续保留未知状态。
 		return "unknown", 0
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusRequestEntityTooLarge && !n.Fetch {
+		n.Summary, n.Title, n.Workspace, n.Error, n.Fetch = "", "", "", "", true
+		return r.Send(ctx, n)
+	}
 	return classify(resp.StatusCode, resp.Header.Get("Retry-After"), time.Now())
 }
 
@@ -104,4 +104,9 @@ func classify(code int, retry string, now time.Time) (string, int64) {
 	default:
 		return "blocked", 0
 	}
+}
+
+// StatusOnly 仅保留协议和投递标识，用于用户选择仅状态及到期清理。
+func (n *Notice) StatusOnly() {
+	*n = Notice{Schema: n.Schema, ID: n.ID, Ref: n.Ref, Revision: n.Revision, Kind: n.Kind}
 }

@@ -27,14 +27,17 @@ type Request struct {
 }
 
 // Result 是目标轮次的执行状态及可用的最终回复。
-type Result struct{ State, Text, ResultRun string }
+type Result struct {
+	State, Text, ResultRun string
+	Questions              []string
+}
 
 // ErrTaken 表示 T3 返回的目标与已确认的绑定不一致，或目标当前无法续做。
 var ErrTaken = errors.New("会话活动或权限变化，请在 T3 核对")
 
 // Dispatch 首次派单创建会话，追问通过原绑定发送并保留上下文。
 func (c *Client) Dispatch(ctx context.Context, r Request) (Binding, error) {
-	args := object{"clientRequestId": r.Key, "message": r.Message + "\n\n请在最终回复末尾单独写一行「公开摘要：…」。限 300 字，禁止包含路径、代码或敏感信息。如无法安全摘要请省略。"}
+	args := object{"clientRequestId": r.Key, "message": r.Message}
 	if r.Previous.ThreadID != "" {
 		return c.followup(ctx, r, args)
 	}

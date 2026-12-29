@@ -28,6 +28,8 @@ type Config struct {
 	Remote                                   bool
 }
 type Job struct {
+	SingleRun                                                                 bool
+	Questions                                                                 []string
 	FallbackModel                                                             t3.Model
 	Scratch                                                                   bool
 	Workspace                                                                 t3.Workspace
@@ -44,6 +46,7 @@ type Job struct {
 	Remote                                                                    bool
 }
 type Input struct {
+	Compact       bool          `json:"compact,omitempty"`
 	Workspace     *t3.Workspace `json:"workspace,omitempty"`
 	ProjectID     string        `json:"project_id,omitempty"`
 	ThreadID      string        `json:"thread_id,omitempty"`
@@ -66,19 +69,22 @@ type Input struct {
 	Profile string `json:"profile"`
 }
 type View struct {
-	Workspace    string `json:"workspace,omitempty"`
-	Project      string `json:"project_id,omitempty"`
-	Thread       string `json:"thread_id,omitempty"`
-	Environment  string `json:"environment_id,omitempty"`
-	Run          string `json:"run_id,omitempty"`
-	Link         string `json:"link,omitempty"`
-	Error        string `json:"error,omitempty"`
-	Ref          string `json:"task_ref"`
-	Revision     int    `json:"revision"`
-	State        string `json:"state"`
-	Title        string `json:"title,omitempty"`
-	Summary      string `json:"summary,omitempty"`
-	Notification string `json:"notification"`
+	Following    bool     `json:"following"`
+	ResultRun    string   `json:"result_run_id,omitempty"`
+	Questions    []string `json:"question_ids,omitempty"`
+	Workspace    string   `json:"workspace,omitempty"`
+	Project      string   `json:"project_id,omitempty"`
+	Thread       string   `json:"thread_id,omitempty"`
+	Environment  string   `json:"environment_id,omitempty"`
+	Run          string   `json:"run_id,omitempty"`
+	Link         string   `json:"link,omitempty"`
+	Error        string   `json:"error,omitempty"`
+	Ref          string   `json:"task_ref"`
+	Revision     int      `json:"revision"`
+	State        string   `json:"state"`
+	Title        string   `json:"title,omitempty"`
+	Summary      string   `json:"summary,omitempty"`
+	Notification string   `json:"notification"`
 }
 type Engine struct {
 	DB        *store.DB
@@ -96,6 +102,7 @@ type Engine struct {
 	wg        sync.WaitGroup
 }
 type Status struct {
+	Following map[string]bool
 	Connected bool
 	Config    Config
 
@@ -112,6 +119,9 @@ type Status struct {
 func New(db *store.DB) (*Engine, error) {
 	e := &Engine{DB: db, beats: map[string]int64{}, wake: make(chan struct{}, 1)}
 	err := db.Update(func(t *store.Tx) error {
+		for _, id := range t.IDs("following") {
+			refreshFollow(t, id)
+		}
 		for _, j := range store.All[Job](t, "operations") {
 			if j.State == "preparing" {
 				j.State = "queued"
@@ -186,6 +196,12 @@ func (e *Engine) Status() (Status, error) {
 	e.mu.RUnlock()
 	err := e.DB.Update(func(t *store.Tx) error {
 		s.Config = config(t)
+		s.Following = map[string]bool{}
+		for _, ref := range t.IDs("following") {
+			if current, ok := latest(t, ref); ok {
+				s.Following[current.Key] = true
+			}
+		}
 		s.Jobs = store.All[Job](t, "operations")
 		s.Notices = store.All[delivery.Entry](t, "outbox")
 		for i := range s.Jobs {
@@ -199,7 +215,12 @@ func (e *Engine) Status() (Status, error) {
 
 // visible 按创建时与当前策略中更严格的权限裁剪。
 func visible(t *store.Tx, j Job, c Config) View {
-	v := View{Workspace: j.Workspace.Name, Project: j.Project, Thread: j.Binding.ThreadID, Environment: j.Binding.EnvironmentID, Run: j.Binding.RunID, Link: j.Binding.Link, Error: j.Error, Title: j.Title, Ref: j.Ref, Revision: j.Revision, State: j.State, Notification: "off"}
+	v := View{
+		Following: follows(t, j.Ref), ResultRun: j.ResultRun, Questions: j.Questions,
+		Workspace: j.Workspace.Name, Project: j.Project, Thread: j.Binding.ThreadID,
+		Environment: j.Binding.EnvironmentID, Run: j.Binding.RunID, Link: j.Binding.Link,
+		Error: j.Error, Title: j.Title, Ref: j.Ref, Revision: j.Revision, State: j.State, Notification: "off",
+	}
 	if j.Route != "" && c.Route == j.Route && !c.QueryOnly {
 		v.Notification = "enabled"
 		if c.Quiet {
@@ -236,6 +257,9 @@ func (e *Engine) Call(method string, in Input) (any, error) {
 		e.mu.Unlock()
 		return map[string]string{"version": version.Current, "verification": code}, nil
 	}
+	if method == "task_unwatch" {
+		return e.Unwatch(in.Ref)
+	}
 	if method == "task_track" {
 		return e.trackExisting(in)
 	}
@@ -257,6 +281,7 @@ func (e *Engine) Call(method string, in Input) (any, error) {
 				}
 				if method == "task_get" {
 					if j.Ref == in.Ref && (in.Revision == 0 || j.Revision == in.Revision) {
+						refreshFollow(t, j.Ref)
 						output = visible(t, j, c)
 						return nil
 					}
@@ -267,7 +292,14 @@ func (e *Engine) Call(method string, in Input) (any, error) {
 						in.Offset--
 						continue
 					}
-					list = append(list, visible(t, j, c))
+					if in.ThreadID != "" {
+						refreshFollow(t, j.Ref)
+					}
+					v := visible(t, j, c)
+					if in.Compact {
+						v.Summary = ""
+					}
+					list = append(list, v)
 				}
 				if in.Limit > 0 && len(list) >= in.Limit {
 					break

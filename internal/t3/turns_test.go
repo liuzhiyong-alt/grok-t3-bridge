@@ -86,6 +86,7 @@ func TestDispatchWorkspaceStrategies(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			tc.request.Message = "仅分析 /tmp/测试.go，不改代码。\n保留本行\n"
 			c := turnsClient(t, func(name string, args object) object {
 				switch name {
 				case "t3_project_list":
@@ -94,6 +95,9 @@ func TestDispatchWorkspaceStrategies(t *testing.T) {
 					}
 					return object{"projects": []object{{"id": "p", "workspaceRoot": tc.request.Root}}}
 				case "t3_thread_launch":
+					if args["message"] != tc.request.Message {
+						t.Error("原始指令被修改")
+					}
 					if tc.wantError {
 						t.Error("目录校验失败后不应启动")
 					}

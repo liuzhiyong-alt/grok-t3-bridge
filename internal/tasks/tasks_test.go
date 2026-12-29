@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/store"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -148,7 +146,7 @@ func TestParallel(t *testing.T) {
 	if len(s.Notices) != 2 || s.Notices[0].Notice.Ref != b.Ref || s.Notices[1].Notice.Ref != a.Ref {
 		t.Fatal("乱序串线")
 	}
-	if s.Notices[0].Notice.Summary != second.Key[:8] || s.Notices[1].Notice.Summary != first.Key[:8] {
+	if s.Notices[0].Notice.Summary != "私有正文\n公开摘要："+second.Key[:8] || s.Notices[1].Notice.Summary != "私有正文\n公开摘要："+first.Key[:8] {
 		t.Fatal("摘要串线")
 	}
 	in := Input{Request: "q", Ref: b.Ref, Expected: 1, Message: "继续"}
@@ -201,9 +199,7 @@ func TestInputs(t *testing.T) {
 	if err != nil || len(s.Notices) != 1 || s.Notices[0].State != "withdrawn" {
 		t.Fatal("审批提醒未撤销")
 	}
-	if strings.Contains(delivery.Summary("公开摘要：token=demo"), "demo") {
-		t.Fatal("敏感内容泄露")
-	}
+
 }
 
 // TestCleanup 确认积压阻止清理，撤回后按保留时间清理密文与映射。
@@ -224,6 +220,9 @@ func TestCleanup(t *testing.T) {
 		t.Fatal("误删积压")
 	}
 	if err := e.Withdraw(s.Notices[0].Notice.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Unwatch(j.Ref); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.Clean(time.Now().Add(8*24*time.Hour), false); err != nil {

@@ -109,12 +109,12 @@ func (h *host) action(cmd command) error {
 		return h.changeLogin(cmd.Value)
 	case "copy":
 		text := h.connector()
-		if cmd.Value == "skill" || cmd.Value == "routine" {
-			data, err := bot.Templates.ReadFile(cmd.Value + ".md")
+		if cmd.Value == "skill" || cmd.Value == "routine" || cmd.Value == "memory" {
+			data, err := bot.Text(cmd.Value)
 			if err != nil {
 				return errors.New("模板不可用")
 			}
-			text = string(data)
+			text = data
 		}
 		h.app.Clipboard.SetText(text)
 		return nil
@@ -132,6 +132,9 @@ func (h *host) action(cmd command) error {
 		h.engine.SetRoute(h.route)
 		h.routeCode = ""
 		return h.engine.Configure(func(c *tasks.Config) error { c.Route = h.route.ID; c.QueryOnly = false; return nil })
+	case "unwatch":
+		_, err := h.engine.Unwatch(cmd.Value)
+		return err
 	case "recheck":
 		return h.engine.Recheck(cmd.Value)
 	case "replay", "withdraw", "clean", "forget", "open":

@@ -38,7 +38,7 @@ swiftc -target arm64-apple-macos13 -O macos/main.swift macos/PersonalAgent.swift
 go build -ldflags "$flags" -trimpath -o "$root/Contents/MacOS/grok-t3-mcp" ./cmd/grok-t3-mcp
 go build -ldflags "$flags" -trimpath -tags production -o "$helper/Contents/MacOS/BridgeHelper" .
 mkdir -p "$root/Contents/Resources/bot"
-cp bot/*.md "$root/Contents/Resources/bot/"
+cp -R bot/references bot/*.md "$root/Contents/Resources/bot/"
 for f in "$root/Contents/MacOS/grok-t3-mcp" "$helper" "$root"; do
  codesign --force --options runtime --sign "$signer" "$f"
 done
