@@ -6,15 +6,24 @@
 
 1. 从 [GitHub Release](https://github.com/liuzhiyong-alt/grok-t3-bridge/releases/latest) 下载对应版本。Mac 支持 Apple Silicon，Windows x64 需要 WebView2。使用源码开发版可在 Mac 执行 `make build`，再打开 dist 中的应用。
 2. 启动 T3 Code，在 Bridge 的「连接与设置」连接 T3。按需要选择 T3 授权。T3 的项目创建、更新和删除要求 Full Access。新会话默认 Full Access，明确指定其他模式时沿用指定值。模型优先使用调用方选择，其次使用 T3 默认值。若 T3 明确缺少默认模型，异步派单可复用旧版保存的模型。
-3. 在 Grok 桌面端添加「命令 → 这台电脑」连接器，复制设置中的可执行路径。Mac 参数留空，Windows 参数填 `--mcp`。把 [Skill](bot/skill.md) 加给自己的 Bot。升级后刷新连接器的工具列表和 Skill。
+3. 在 Grok 桌面端添加「命令 → 这台电脑」连接器，复制设置中的可执行路径。Mac 参数留空，Windows 参数填 `--mcp`。在设置中复制 Skill，将[协作规则](bot/skill.md)、[工作区](bot/references/workspace.md)和[选模说明](bot/references/models.md)合并保存为私人技能「T3 任务协作」。可将[个人偏好模板](bot/memory.md)交给主 Bot 合并到长期记忆。升级后刷新连接器工具列表和 Skill。
 4. 需要主动回报时按[例程说明](bot/routine.md)创建 Webhook 例程，把地址和密钥填入 Bridge 并核验试发消息。例程会消耗 Grok 用量。没有配置通知也可派单、查询和继续会话。
 
 ## 日常使用
 
-- “让 T3 分别调查两件事，做好告诉我。” 可直接用 T3 工具，也可通过 `task_submit` 异步提交。用 `task_list`、`task_get` 定位回执，`task_followup` 继续原会话。通过 `task_track` 补充跟踪在 T3 里启动的执行。
-- “开订单导出需求，用后台和前端两个仓，先出方案。” 给 `task_submit` 传 `workspace`，例如 `{"name":"订单导出","repositories":["backend","frontend"],"branch":"feat/order-export"}`。默认从 `~/develop/code-space` 取原仓，在 `~/develop/workspaces/订单导出` 下创建各仓工作树，将父目录注册为 T3 项目并从项目根启动会话。根目录可在应用中修改。
+- “让 T3 分别调查两件事，做好告诉我。” 可直接用 T3 工具，也可通过 `task_submit` 异步提交。用 `task_list`、`task_get` 定位回执，用 `t3_thread_send` 的 `mode=auto` 继续原会话。用户直接在 T3 修改过要求时，只需转达增量。`task_followup` 保留严格的旧轮次检查。
+- “在订单导出需求中修改后台和前端两个仓。” 给 `task_submit` 传 `workspace`，例如 `{"name":"tut-123-order-export","repositories":["backend","frontend"],"branch":"feat/tut-123-order-export"}`。默认从 `~/develop/code-space` 取原仓，在 `~/develop/workspaces/tut-123-order-export` 下创建各仓工作树，将父目录注册为 T3 项目并从项目根启动会话。根目录可在应用中修改。
 - `workspace_prepare` 只准备需求。用 `workspace_list` 找到已登记的需求。已有项目也可直接通过 T3 原生工具查找、归档或删除。移除 T3 项目后，磁盘工作树另行清理。
 - 通知与原生结果独立。完整结果可通过 T3 原生会话读取工具获取。Webhook 受理后可在 Grok 确认送达。授权到期时重新连接，Bridge 继续核对原任务。
+
+## 关注、答卡和回报
+
+- 只读调查优先用已有项目或 Scratch。开发用 `workspace_prepare` 准备变更仓，再从需求父目录以 `workspaceStrategy.type=root` 启动。新分支默认使用最新远程主干，续接前核对本地和远端同名需求的实际归属。
+- 通过 Bridge 创建并执行的新会话默认持续关注。已有会话用 `task_track(thread_id, environment_id)` 从最新轮开始关注，指定 `run_id` 可只补查一轮。用 `task_unwatch(task_ref)` 或任务中心的「取消关注」停止登记后续轮次，已开始的执行照常结束。老版本历史不会自动开启关注。
+- 事件到达、重连、启动和指定会话查询时唤醒核对。正常从上次实际交付轮次逐轮补查，若该轮已超出 T3 的最近 50 轮窗口，只能确认最新轮。切换执行设备或迁移会话后按新环境重新定位。
+- 问题卡用 `t3_pending_request` 的 list、read、respond 核实并回答原请求。权限审批在 T3 内处理。问题已在 T3 解决时不必再次提交。
+- `task_list(compact=true)` 只列索引。按 `task_get(task_ref, revision)` 回查精确轮次。完整回复模式下，兼容字段 `summary` 保存最终助手原文。通知带源轮次、实际结果轮次、问题编号及原会话链接。Webhook 若明确返回 HTTP 413，将只送索引并标记 `fetch_result=true`。结果不明时不自动重发。
+- **完整回复模式会将原文、路径与链接发到个人 Grok 云端。** 可在「连接与设置」改为仅发送状态。清理本机记录不会清除 T3 和 Grok 已有内容。
 
 ## 自动更新
 
@@ -53,6 +62,8 @@ make dmg
 
 - 个人临时签名版在用户同意开启后，写入当前用户的 `~/Library/LaunchAgents/app.grokt3.bridge.personal.plist`。切换开关会重启菜单栏服务。异常退出由 launchd 恢复，正常退出后保持停止，重新打开应用或下次登录可恢复。
 - 具有 Apple 团队身份的正式签名版使用 SMAppService。切换签名类型或移动安装目录前，先在旧应用关闭登录启动。两种方式均不修改 T3 和 Grok 本身的启动项。
-- 原会话跳转、通知、搜索、清理与重新核对均在应用内操作。默认清理 7 天以前已结束任务的正文，30 天清除其映射和去重记录。有积压或待核对的任务保留。
+- 原会话跳转、通知、搜索、清理与重新核对均在应用内操作。默认清理 7 天以前已结束任务的正文。未关注的临时任务 30 天后移除映射，保留仍在关注的会话定位信息。有积压或待核对的任务保留。
 
 历史版本的 Scratch 实机结果见[本地验收记录](docs/LOCAL-ACCEPTANCE.md)。
+
+新版个人协作和分项实测见[协作联测记录](docs/COLLAB-ACCEPTANCE.md)。

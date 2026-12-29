@@ -35,9 +35,14 @@ func (c *Client) Resolve(ctx context.Context, b Binding) (Result, error) {
 	}
 	// wait 按原 runId 查询，T3 会沿重启链返回实际承接该消息的轮次。
 	b.RunID = w.RunID
-	if w.Status == "waiting" || len(w.PendingQuestionRequestIDs) > 0 ||
+	// wait 在部分执行端只返回等待状态，避免把当前问题误配给已完成的旧轮次。
+	questions := w.PendingQuestionRequestIDs
+	if len(questions) == 0 && (t.ActiveRunID == b.RunID || t.ActiveRunID == "" && t.LatestRunID == b.RunID) {
+		questions = t.PendingQuestionRequestIDs
+	}
+	if w.Status == "waiting" || len(questions) > 0 ||
 		(w.TimedOut || w.HasPendingChildRuns) && t.PendingRequestCount > 0 && t.ActiveRunID == b.RunID {
-		return Result{State: "waiting"}, nil
+		return c.waiting(ctx, b, questions), nil
 	}
 	if w.HasPendingChildRuns || w.TimedOut {
 		return Result{State: "running"}, nil
@@ -55,7 +60,7 @@ func (c *Client) Resolve(ctx context.Context, b Binding) (Result, error) {
 		result.Text, err = c.reply(ctx, b)
 	case "failed", "cancelled", "interrupted":
 	case "waiting":
-		return Result{State: "waiting"}, nil
+		return c.waiting(ctx, b, questions), nil
 	case "preparing", "starting", "queued", "running":
 		result.State = "running"
 	default:
@@ -64,11 +69,30 @@ func (c *Client) Resolve(ctx context.Context, b Binding) (Result, error) {
 	return result, err
 }
 
+// waiting 在只提供 pendingRequestCount 的 T3 版本上补取可回答的问题标识。
+// 权限审批不在 list 内。旧版不支持查询时仍通过原会话提醒，不影响回报。
+func (c *Client) waiting(ctx context.Context, b Binding, ids []string) Result {
+	if len(ids) == 0 {
+		args := threadArgs(b)
+		args["action"] = "list"
+		var pending struct{ RequestIDs []string }
+		if c.tool(ctx, "t3_pending_request", args, &pending) == nil {
+			ids = pending.RequestIDs
+		}
+	}
+	return Result{State: "waiting", Questions: ids}
+}
+
 // replyItem 对应 T3 消息时间线的一段文本，分页截断时禁止发送不完整内容。
 type replyItem struct {
-	Type, RunID, SourceThreadID, Text, ItemID string
-	TextTruncated                             bool
-	NextTextOffset                            *int
+	Type, RunID, SourceThreadID, Text, ItemID, Visibility string
+	TextTruncated                                         bool
+	NextTextOffset                                        *int
+}
+
+// belongs 当前会话的消息可以省略来源。继承上下文和其他会话的消息不能代替本轮回复。
+func (item replyItem) belongs(result Binding) bool {
+	return item.RunID == result.RunID && item.Visibility != "inherited" && (item.SourceThreadID == "" || item.SourceThreadID == result.ThreadID)
 }
 
 // reply 从最近一页向前检索，只采纳目标轮次的最终助手消息。
@@ -86,7 +110,7 @@ func (c *Client) reply(ctx context.Context, result Binding) (string, error) {
 		}
 		for i := len(page.Items) - 1; i >= 0; i-- {
 			item := page.Items[i]
-			if item.RunID != result.RunID || item.Type != "assistant_message" || item.SourceThreadID != result.ThreadID {
+			if item.Type != "assistant_message" || !item.belongs(result) {
 				continue
 			}
 			if strings.TrimSpace(item.Text) == "" && !item.TextTruncated {
@@ -125,7 +149,7 @@ func (c *Client) fullText(ctx context.Context, result Binding, item replyItem) (
 		if err := c.tool(ctx, "t3_thread_read", args, &more); err != nil {
 			return "", err
 		}
-		if len(more.Items) != 1 || more.Items[0].ItemID != item.ItemID || more.Items[0].RunID != result.RunID || more.Items[0].SourceThreadID != result.ThreadID {
+		if len(more.Items) != 1 || more.Items[0].ItemID != item.ItemID || !more.Items[0].belongs(result) {
 			return "", errors.New("T3 回复分页不匹配")
 		}
 		item = more.Items[0]

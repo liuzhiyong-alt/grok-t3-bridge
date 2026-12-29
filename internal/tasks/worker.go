@@ -3,12 +3,12 @@ package tasks
 import (
 	"context"
 	"errors"
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/store"
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
-
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/store"
+	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
 )
 
 // signal 合并唤醒请求，真实工作由持久状态决定。
@@ -127,6 +127,12 @@ func (e *Engine) record(key, kind string, event t3.Event) error {
 		if kind == "heartbeat" {
 			return nil
 		}
+		// 会话结束后仍需收到后续轮次的事件。重连时只补查已关注的会话。
+		for _, f := range store.All[follow](t, "following") {
+			if j, ok := latest(t, f.Ref); ok && (kind == "active" || event.Truncated || event.Data.ThreadID == j.Binding.ThreadID) {
+				t.Put("following", f.Ref, follow{Ref: f.Ref})
+			}
+		}
 		for _, j := range store.All[Job](t, "operations") {
 			if j.State != "running" && j.State != "waiting" {
 				continue
@@ -170,6 +176,7 @@ func (e *Engine) Start(ctx context.Context) {
 		}
 	})
 	e.wg.Go(func() { e.deliver(ctx) })
+	e.wg.Go(func() { e.followThreads(ctx) })
 	e.wg.Go(func() {
 		busy := map[string]bool{}
 		done := make(chan string, 4)
@@ -320,7 +327,9 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 			if dispatch {
 				j.State = "uncertain"
 			}
-			if errors.Is(err, t3.ErrTaken) || j.Checks >= 6 && dispatch || j.Checks >= 30 {
+			// 已有轮次仅需恢复读取。长时间离线不应让用户必须手动重新核对。
+			offline := !dispatch && (errors.Is(err, t3.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded))
+			if errors.Is(err, t3.ErrTaken) || j.Checks >= 6 && dispatch || j.Checks >= 30 && !offline {
 				j.State = "review"
 				withdraw(t, j)
 			}
@@ -331,6 +340,9 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 				return nil
 			}
 			j.Binding = binding
+			if j.Previous.ThreadID == "" {
+				t.Put("following", j.Ref, follow{Ref: j.Ref})
+			}
 			if binding.ModelSelection.Model != "" {
 				j.Model = binding.ModelSelection
 			}
@@ -365,6 +377,12 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 func apply(t *store.Tx, j *Job, r t3.Result, now int64) {
 	j.State = r.State
 	if r.State == "waiting" {
+		// 连续问题之间可能没有可见的运行期，按问题标识撤回上一张卡。
+		if !slices.Equal(j.Questions, r.Questions) {
+			withdraw(t, *j)
+			j.Waiting = 0
+			j.Questions = r.Questions
+		}
 		if j.Waiting == 0 {
 			j.Waiting = now
 		}
@@ -376,12 +394,14 @@ func apply(t *store.Tx, j *Job, r t3.Result, now int64) {
 	}
 	withdraw(t, *j)
 	j.Waiting = 0
+	j.Questions = nil
 	if r.State == "running" {
 		return
 	}
 	j.ResultRun = r.ResultRun
+	refreshFollow(t, j.Ref)
 	if j.Allowed && config(t).Summary {
-		j.Summary = delivery.Summary(r.Text)
+		j.Summary = r.Text
 	}
 	enqueue(t, *j)
 }

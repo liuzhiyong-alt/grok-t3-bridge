@@ -350,3 +350,24 @@ func (m *workspaceTestMCP) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(object{"jsonrpc": "2.0", "id": 1, "result": object{"structuredContent": result}})
 }
+
+// TestResumeRemoteDemand 验证另一台设备已推送的需求优先于主干。
+func TestResumeRemoteDemand(t *testing.T) {
+	seed := initWorkspaceRepo(t, filepath.Join(t.TempDir(), "seed"), "main")
+	root := t.TempDir()
+	source := filepath.Join(root, "api")
+	runTestWorkspaceGit(t, root, "clone", seed, source)
+	branch := "feat/tut-123-orders"
+	runTestWorkspaceGit(t, seed, "switch", "-c", branch)
+	runTestWorkspaceGit(t, seed, "commit", "--allow-empty", "-m", "orders")
+	want := runTestWorkspaceGit(t, seed, "rev-parse", "HEAD")
+	runTestWorkspaceGit(t, seed, "switch", "main")
+	// 本地没有该需求分支，首次挂载必须保留远端已完成的工作。
+	client := newWorkspaceTestClient(t, &workspaceTestMCP{})
+	w := Workspace{Name: "tut-123-orders", Branch: branch, Repositories: []string{"api"}}
+	result, err := client.PrepareWorkspace(context.Background(), root, t.TempDir(), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWorkspaceCheckout(t, filepath.Join(result.Root, "api"), branch, want)
+}

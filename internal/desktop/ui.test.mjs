@@ -76,6 +76,7 @@ test("同一需求的会话归组，Scratch 和同名项目保留各自入口", 
     ({ Key, Ref: Key, Title, State, Updated, Workspace, Binding, Revision: 1, Model: { model: "requested-model" } });
   const { elements, calls, click } = await loadWindow({
     Connected: true, Streams: 3, Config: {},
+    Following: { dev: true },
     Jobs: [
       job("scratch", "查文档", "completed", 1, {}, {}),
       job("plan", "方案", "completed", 2, workspace, binding),
@@ -93,6 +94,8 @@ test("同一需求的会话归组，Scratch 和同名项目保留各自入口", 
   assert.match(html, /data-action="open" data-value="dev">打开原会话/);
   assert.match(html, /补充要求.*已合并到同轮补充.*data-action="open" data-value="steer">打开原会话/);
   assert.doesNotMatch(html, /data-action="open" data-value="verify"/);
+  assert.match(html, /data-action="unwatch" data-value="dev">取消关注/);
+  assert.equal((html.match(/取消关注/g) || []).length, 1);
   await click({ action: "open", value: "dev" });
   assert.deepEqual(calls.at(-1), { Action: "open", Value: "dev" });
 });

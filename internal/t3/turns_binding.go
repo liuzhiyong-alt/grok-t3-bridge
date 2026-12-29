@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"sort"
 	"strings"
 )
 
@@ -19,6 +20,7 @@ type thread struct {
 }
 
 type threadRun struct {
+	Ordinal                          int
 	RunID, ProviderInstanceID, Model string
 }
 
@@ -185,4 +187,31 @@ func (c *Client) Recover(ctx context.Context, key string) (Binding, error) {
 		model = t.modelSelection()
 	}
 	return Binding{ThreadID: t.ThreadID, ProjectID: t.ProjectID, RunID: run.RunID, EnvironmentID: t.EnvironmentID, Link: t.Link, ModelSelection: model, Branch: t.Branch}, nil
+}
+
+// NextBinding 从实际交付轮次向后逐轮补查。只读本会话元数据，模型可由用户在 T3 更换。
+func (c *Client) NextBinding(ctx context.Context, b Binding, resultRun string) (Binding, error) {
+	// 用户可能更换工作分支，关注关系只绑定环境和会话。
+	b.Branch = ""
+	d, err := c.inspect(ctx, b, 50)
+	if err != nil {
+		return Binding{}, err
+	}
+	t := d.Thread
+	if resultRun == "" {
+		resultRun = b.RunID
+	}
+	if t.LatestRunID == "" || t.LatestRunID == resultRun || t.LatestRunID == b.RunID {
+		return Binding{}, nil
+	}
+	// T3 不保证数组方向。缺失锚点时只恢复可确认的最新轮，避免重播关注之前的历史。
+	sort.SliceStable(d.RecentRuns, func(i, j int) bool { return d.RecentRuns[i].Ordinal < d.RecentRuns[j].Ordinal })
+	next := t.LatestRunID
+	for i, r := range d.RecentRuns {
+		if r.RunID == resultRun && i+1 < len(d.RecentRuns) {
+			next = d.RecentRuns[i+1].RunID
+			break
+		}
+	}
+	return Binding{ThreadID: t.ThreadID, EnvironmentID: t.EnvironmentID, ProjectID: t.ProjectID, Link: t.Link, RunID: next}, nil
 }

@@ -50,7 +50,7 @@ func (e *Engine) prepare(ctx context.Context, c *t3.Client, j Job) {
 	})
 	if err == nil {
 		if w.Branch == "" {
-			w.Branch = "feature/" + strings.Join(strings.Fields(w.Name), "-")
+			w.Branch = "feat/" + strings.Join(strings.Fields(w.Name), "-")
 		}
 		w, err = c.PrepareWorkspace(ctx, cfg.CodeRoot, cfg.WorkRoot, w)
 	}

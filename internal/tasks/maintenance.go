@@ -81,14 +81,18 @@ func (e *Engine) Clean(now time.Time, immediate bool) error {
 				continue
 			}
 			age := now.Sub(time.Unix(current.Updated, 0))
-			if immediate || removed[j.Ref] || current.Project == "" && age >= 30*24*time.Hour {
+			// 保留关注的定位信息，正文与已发送的通知照常到期。
+			watched := follows(t, j.Ref)
+			if !watched && (immediate || removed[j.Ref] || current.Project == "" && age >= 30*24*time.Hour) {
 				removed[j.Ref] = true
 				t.Delete("operations", j.Key)
 				t.Delete("tasks", j.Ref)
-			} else if age >= 7*24*time.Hour {
+			} else if immediate || age >= 7*24*time.Hour {
 				stripped[j.Ref] = true
 				j.Message = ""
-				j.Title = ""
+				if !watched || current.Key != j.Key {
+					j.Title = ""
+				}
 				j.Summary = ""
 				j.Allowed = false
 				t.Put("operations", j.Key, j)
@@ -98,10 +102,7 @@ func (e *Engine) Clean(now time.Time, immediate bool) error {
 			if removed[n.Notice.Ref] {
 				t.Delete("outbox", n.Notice.ID)
 			} else if stripped[n.Notice.Ref] {
-				n.Notice.Link = ""
-				n.Notice.Workspace = ""
-				n.Notice.Title = ""
-				n.Notice.Summary = ""
+				n.Notice.StatusOnly()
 				t.Put("outbox", n.Notice.ID, n)
 			}
 		}

@@ -1,17 +1,24 @@
 package delivery
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptrace"
 	"strings"
 	"testing"
 	"time"
 )
 
-// TestPolicy 覆盖凭据、地址欺骗、超长摘要和不确定受理。
+// TestPolicy 覆盖凭据、地址欺骗、完整原文和不确定受理。
 func TestPolicy(t *testing.T) {
-	for _, s := range []string{"仅正文", "公开摘要：/Users/example", "公开摘要：Bearer test", "公开摘要：" + strings.Repeat("长", 301), "公开摘要：hello\n附言"} {
-		if Summary(s) != "" {
-			t.Error("错误放行")
-		}
+	body := "普通正文\n/Users/example/示例.txt\nhttps://example.org/a?b=123456789\n" + "示例 token " + strings.Repeat("长", 301)
+	raw, err := json.Marshal(Notice{Summary: body})
+	var got Notice
+	if err != nil || json.Unmarshal(raw, &got) != nil || got.Summary != body {
+		t.Fatal("多行原文传递失败")
 	}
 	for _, address := range []string{"https://grok.com.attacker.com/webhooks/x", "http://grok.com/webhooks/x", "https://a@grok.com/webhooks/x", "https://grok.com/other"} {
 		if (Route{address, "x", "id"}).Valid() {
@@ -27,5 +34,61 @@ func TestPolicy(t *testing.T) {
 		if s != want || code == 429 && due != now.Unix()+60 {
 			t.Fatal(code, s)
 		}
+	}
+}
+
+type transportFunc func(*http.Request) (*http.Response, error)
+
+// RoundTrip 只在本测试进程内控制网络阶段，避免请求真实 Webhook。
+func (f transportFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// TestSendConnectionBoundary 冷连接失败可以重试，建立连接后中断不能自动重复唤醒。
+func TestSendConnectionBoundary(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	r := Route{URL: "https://api2.cursor.sh/automations/webhook/test", Secret: "example", ID: "test"}
+	for _, connected := range []bool{false, true} {
+		http.DefaultTransport = transportFunc(func(req *http.Request) (*http.Response, error) {
+			if connected {
+				httptrace.ContextClientTrace(req.Context()).GotConn(httptrace.GotConnInfo{})
+			}
+			return nil, errors.New("测试连接中断")
+		})
+		got, _ := r.Send(context.Background(), Notice{})
+		if connected && got != "unknown" || !connected && got != "retry" {
+			t.Fatal(connected, got)
+		}
+	}
+}
+
+// TestPayloadRejected 确认只有明确的 413 才改用原轮次索引，保留正文及精确查询字段。
+func TestPayloadRejected(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	r := Route{URL: "https://api2.cursor.sh/automations/webhook/test", Secret: "example", ID: "test"}
+	n := Notice{Ref: "ref", Revision: 3, Run: "start", ResultRun: "end", Summary: strings.Repeat("长文", 1200)}
+	calls := 0
+	http.DefaultTransport = transportFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		var got Notice
+		if err := json.NewDecoder(req.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		status := 413
+		if calls == 1 {
+			if got.Summary != n.Summary || got.Fetch {
+				t.Fatal("正文未经发送就被裁剪")
+			}
+		} else {
+			if got.Summary != "" || !got.Fetch || got.ResultRun != n.ResultRun || got.Ref != n.Ref || got.Revision != 3 {
+				t.Fatal("没有定位原轮次的索引")
+			}
+			status = 202
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})
+	got, _ := r.Send(context.Background(), n)
+	if got != "accepted" || calls != 2 || n.Summary == "" {
+		t.Fatal(got, calls)
 	}
 }
