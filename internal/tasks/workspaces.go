@@ -61,14 +61,14 @@ func (e *Engine) prepare(ctx context.Context, c *t3.Client, j Job) {
 			if errors.Is(err, t3.ErrDenied) {
 				j.Error = t3.ErrDenied.Error() + "。重新授权后用原请求号重试，可复用已建工作树。"
 			}
-			enqueue(t, j)
+			enqueue(t, j, "")
 		} else {
 			t.Put("workspaces", w.Name, w)
 			j.Workspace, j.Project, j.Root = w, w.ProjectID, w.Root
 			j.State = "queued"
 			if j.PrepareOnly {
 				j.State = "completed"
-				enqueue(t, j)
+				enqueue(t, j, "")
 			}
 		}
 		t.Put("operations", j.Key, j)

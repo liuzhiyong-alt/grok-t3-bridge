@@ -133,28 +133,50 @@ func (e *Engine) record(key, kind string, event t3.Event) error {
 				t.Put("following", f.Ref, follow{Ref: f.Ref})
 			}
 		}
+		var seenAt int64
+		duplicate := kind == "event" && !event.Truncated && t.Get("inbox", event.EventID, &seenAt)
+		matched := false
 		for _, j := range store.All[Job](t, "operations") {
 			if j.State != "running" && j.State != "waiting" {
 				continue
 			}
 			if kind == "event" && !event.Truncated {
-				if event.Data.ThreadID != j.Binding.ThreadID || event.Data.RunID != "" && event.Data.RunID != j.Binding.RunID {
+				// 首次重启的承接轮次可能还未入账。同环境同会话的输入事件先触发复核，
+				// 是否撤回则按已知轮次或原卡编号判断，不误撤另一轮的卡。
+				if duplicate || !applyThreadEvent(t, &j, event) {
 					continue
 				}
-				var old int64
-				if t.Get("inbox", event.EventID, &old) {
-					continue
-				}
-				t.Put("inbox", event.EventID, time.Now().Unix())
-				if event.Name == "thread.input_resolved" {
-					withdraw(t, j)
-				}
+				matched = true
 			}
 			j.Next = 0
 			t.Put("operations", j.Key, j)
 		}
+		if matched {
+			t.Put("inbox", event.EventID, time.Now().Unix())
+		}
 		return nil
 	})
+}
+
+// applyThreadEvent 只在事件足以影响本轮状态时唤醒核对，新的输入事件优先于在途旧回执。
+func applyThreadEvent(t *store.Tx, j *Job, event t3.Event) bool {
+	d := event.Data
+	if d.ThreadID != j.Binding.ThreadID ||
+		d.EnvironmentID != "" && j.Binding.EnvironmentID != "" && d.EnvironmentID != j.Binding.EnvironmentID {
+		return false
+	}
+	sameRun := d.RunID == "" || d.RunID == j.Binding.RunID || d.RunID == j.ResultRun
+	if event.Name != "thread.needs_input" && event.Name != "thread.input_resolved" {
+		return sameRun
+	}
+	j.InputRevision++
+	if event.Name == "thread.input_resolved" {
+		sameCard := d.RequestID != "" && slices.Contains(j.Questions, d.RequestID)
+		if sameCard || sameRun && (d.RequestID == "" || len(j.Questions) == 0) {
+			withdraw(t, *j)
+		}
+	}
+	return true
 }
 
 // Start 每个操作只允许一个执行者，通知与核对互不阻塞。
@@ -314,12 +336,16 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 		if !t.Get("operations", j.Key, &live) || live.State != j.State {
 			return nil
 		}
+		if live.InputRevision != j.InputRevision {
+			// 事件已唤醒下一次核对，保留最新状态并丢弃过期的回执。
+			return nil
+		}
 		j.Updated = now
 		j.Error = ""
 		switch {
 		case dispatch && (errors.Is(err, t3.ErrDenied) || errors.Is(err, t3.ErrNoDefaultModel) || errors.Is(err, t3.ErrInvalidRequest)):
 			j.State, j.Error = "failed", err.Error()
-			enqueue(t, j)
+			enqueue(t, j, "")
 		case err != nil:
 			j.Checks++
 			j.Error = err.Error()
@@ -373,27 +399,36 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 	}
 }
 
-// apply 在保存结果的同一事务生成唯一通知。输入请求必须持续存在十秒。
+// apply 在保存结果的同一事务生成通知。有明确请求标识时立即入队。
 func apply(t *store.Tx, j *Job, r t3.Result, now int64) {
 	j.State = r.State
 	if r.State == "waiting" {
-		// 连续问题之间可能没有可见的运行期，按问题标识撤回上一张卡。
-		if !slices.Equal(j.Questions, r.Questions) {
-			withdraw(t, *j)
+		// 保留源轮次，承接轮次也可以发出对应的提问和解决事件。
+		j.ResultRun = r.ResultRun
+		previousID := ""
+		// 对比请求集合，连续换题时原子撤回上一张卡，列表重排不产生新卡。
+		if !sameQuestionIDs(j.Questions, r.Questions) {
+			if j.Waiting != 0 {
+				previousID = noticeID(*j)
+				withdraw(t, *j)
+			}
 			j.Waiting = 0
 			j.Questions = r.Questions
 		}
 		if j.Waiting == 0 {
-			j.Waiting = now
+			startWaiting(t, j, now)
+		}
+		if j.Binding.EnvironmentID == "" {
+			j.Binding.EnvironmentID = r.EnvironmentID
 		}
 		j.Next = now + 5
-		if now-j.Waiting >= 10 {
-			enqueue(t, *j)
+		if len(j.Questions) > 0 || now-j.Waiting >= 10 {
+			enqueue(t, *j, previousID)
 		}
 		return
 	}
 	withdraw(t, *j)
-	j.Waiting = 0
+	j.Waiting, j.WaitingSerial = 0, 0
 	j.Questions = nil
 	if r.State == "running" {
 		return
@@ -403,5 +438,18 @@ func apply(t *store.Tx, j *Job, r t3.Result, now int64) {
 	if j.Allowed && config(t).Summary {
 		j.Summary = r.Text
 	}
-	enqueue(t, *j)
+	enqueue(t, *j, "")
+}
+
+// sameQuestionIDs 比较请求集合，保留 T3 返回的原始显示顺序。
+func sameQuestionIDs(previous, current []string) bool {
+	if len(previous) != len(current) {
+		return false
+	}
+	for _, id := range current {
+		if !slices.Contains(previous, id) {
+			return false
+		}
+	}
+	return true
 }

@@ -145,7 +145,7 @@ func TestScratchAndNotice(t *testing.T) {
 	if err = e.Configure(func(c *Config) error { c.Summary = false; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if n, ok := e.take("test", time.Now().Unix()); !ok || n.Notice.Link != "" {
+	if n, ok := e.take(context.Background(), "test", time.Now().Unix(), nil); !ok || n.Notice.Link != "" {
 		t.Fatal("仅状态模式仍投递链接")
 	}
 }

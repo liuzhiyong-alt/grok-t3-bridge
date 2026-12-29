@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/store"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
 )
 
@@ -87,25 +86,19 @@ func TestQuestionReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	j, _ := e.claim(nil, true)
-	if err = e.DB.Update(func(tx *store.Tx) error {
-		for _, n := range []int64{1, 11, 12, 22, 25} {
-			id := "one"
-			if n >= 12 {
-				id = "two"
-			}
-			apply(tx, &j, t3.Result{State: "waiting", Questions: []string{id}}, n)
-		}
-		tx.Put("operations", j.Key, j)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	ctx := context.Background()
+	for _, id := range []string{"one", "two"} {
+		// 两张卡在同一秒进入待发队列。
+		saveResult(t, e, j.Key, t3.Result{State: "waiting", Questions: []string{id}}, 100)
 	}
-	item, ok := e.take("test", 26)
+	// 上一张卡的解决事件迟到时，不能撤回当前卡。
+	questionResolved(t, e, j, "one")
+	item, ok := e.take(ctx, "test", 100, nil)
 	n := item.Notice
 	if !ok || n.Ref != v.Ref || n.Thread != "qthread-1" || n.Run != "r1" || n.Environment != "mac" || len(n.Questions) != 1 || n.Questions[0] != "two" {
 		t.Fatal("取到过期问题或绑定错误", item)
 	}
-	if _, ok = e.take("test", 27); ok {
+	if _, ok = e.take(ctx, "test", 101, nil); ok {
 		t.Fatal("同一张卡重复投递")
 	}
 }

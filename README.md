@@ -6,8 +6,9 @@
 
 1. 从 [GitHub Release](https://github.com/liuzhiyong-alt/grok-t3-bridge/releases/latest) 下载对应版本。Mac 支持 Apple Silicon，Windows x64 需要 WebView2。使用源码开发版可在 Mac 执行 `make build`，再打开 dist 中的应用。
 2. 启动 T3 Code，在 Bridge 的「连接与设置」连接 T3。按需要选择 T3 授权。T3 的项目创建、更新和删除要求 Full Access。新会话默认 Full Access，明确指定其他模式时沿用指定值。模型优先使用调用方选择，其次使用 T3 默认值。若 T3 明确缺少默认模型，异步派单可复用旧版保存的模型。
-3. 在 Grok 桌面端添加「命令 → 这台电脑」连接器，复制设置中的可执行路径。Mac 参数留空，Windows 参数填 `--mcp`。在设置中复制 Skill，将[协作规则](bot/skill.md)、[工作区](bot/references/workspace.md)和[选模说明](bot/references/models.md)合并保存为私人技能「T3 任务协作」。可将[个人偏好模板](bot/memory.md)交给主 Bot 合并到长期记忆。升级后刷新连接器工具列表和 Skill。
-4. 需要主动回报时按[例程说明](bot/routine.md)创建 Webhook 例程，把地址和密钥填入 Bridge 并核验试发消息。例程会消耗 Grok 用量。没有配置通知也可派单、查询和继续会话。
+3. 在 Grok 桌面端添加「命令 → 这台电脑」连接器，复制设置中的可执行路径。Mac 参数留空，Windows 参数填 `--mcp`。在设置中分别复制[描述](bot/description.md)和 Skill 正文到私人技能「T3 任务协作」。正文已经合并[协作规则](bot/skill.md)、[工作区](bot/references/workspace.md)和[选模说明](bot/references/models.md)。升级后刷新连接器工具列表和对应模板。
+4. 可按需合并主 Bot 的[角色描述](bot/chief.md)和[长期偏好](bot/memory.md)。在「管理 → 知识 → 参考资料」单独上传 [tutu-stack.md](bot/references/tutu-stack.md)，供特殊任务查阅。工程插件由 T3 运行时加载。参考资料独立更新，不会随 Bridge 自动同步。
+5. 需要主动回报时让个人主 Bot 创建 Webhook 例程，使用[例程指令](bot/routine.md)，把地址和密钥填入 Bridge 并核验试发消息。已有例程只更新指令，保留原触发方式和目标。例程会消耗 Grok 用量。没有配置通知也可派单、查询和继续会话。
 
 ## 日常使用
 
@@ -21,9 +22,9 @@
 - 只读调查优先用已有项目或 Scratch。开发用 `workspace_prepare` 准备变更仓，再从需求父目录以 `workspaceStrategy.type=root` 启动。新分支默认使用最新远程主干，续接前核对本地和远端同名需求的实际归属。
 - 通过 Bridge 创建并执行的新会话默认持续关注。已有会话用 `task_track(thread_id, environment_id)` 从最新轮开始关注，指定 `run_id` 可只补查一轮。用 `task_unwatch(task_ref)` 或任务中心的「取消关注」停止登记后续轮次，已开始的执行照常结束。老版本历史不会自动开启关注。
 - 事件到达、重连、启动和指定会话查询时唤醒核对。正常从上次实际交付轮次逐轮补查，若该轮已超出 T3 的最近 50 轮窗口，只能确认最新轮。切换执行设备或迁移会话后按新环境重新定位。
-- 问题卡用 `t3_pending_request` 的 list、read、respond 核实并回答原请求。权限审批在 T3 内处理。问题已在 T3 解决时不必再次提交。
+- 已知原请求编号的问题卡立即入队，只有模糊等待状态时保留 10 秒复核。完整模式的 `questions` 以 `question_ids` 中的请求编号为键携带原卡。正文齐全就直接展示，缺失或过期时用 `t3_pending_request` 的 list、read 回查。提交前再核对当前卡片，用 respond 回答原请求。权限审批在 T3 内处理。问题已在 T3 解决时不必再次提交。
 - `task_list(compact=true)` 只列索引。按 `task_get(task_ref, revision)` 回查精确轮次。完整回复模式下，兼容字段 `summary` 保存最终助手原文。通知带源轮次、实际结果轮次、问题编号及原会话链接。Webhook 若明确返回 HTTP 413，将只送索引并标记 `fetch_result=true`。结果不明时不自动重发。
-- **完整回复模式会将原文、路径与链接发到个人 Grok 云端。** 可在「连接与设置」改为仅发送状态。清理本机记录不会清除 T3 和 Grok 已有内容。
+- **完整回复模式会将回复和问题原文、路径与链接发到个人 Grok 云端。** 可在「连接与设置」改为仅发送状态。清理本机记录不会清除 T3 和 Grok 已有内容。
 
 ## 自动更新
 

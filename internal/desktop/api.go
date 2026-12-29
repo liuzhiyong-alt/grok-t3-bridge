@@ -109,7 +109,8 @@ func (h *host) action(cmd command) error {
 		return h.changeLogin(cmd.Value)
 	case "copy":
 		text := h.connector()
-		if cmd.Value == "skill" || cmd.Value == "routine" || cmd.Value == "memory" {
+		switch cmd.Value {
+		case "chief", "description", "skill", "memory", "tutu-stack", "routine":
 			data, err := bot.Text(cmd.Value)
 			if err != nil {
 				return errors.New("模板不可用")

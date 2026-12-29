@@ -30,6 +30,7 @@ type Config struct {
 type Job struct {
 	SingleRun                                                                 bool
 	Questions                                                                 []string
+	WaitingSerial, InputRevision                                              uint64
 	FallbackModel                                                             t3.Model
 	Scratch                                                                   bool
 	Workspace                                                                 t3.Workspace

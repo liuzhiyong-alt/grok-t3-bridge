@@ -103,6 +103,7 @@ func (e *Engine) Clean(now time.Time, immediate bool) error {
 				t.Delete("outbox", n.Notice.ID)
 			} else if stripped[n.Notice.Ref] {
 				n.Notice.StatusOnly()
+				n.UnreadQuestions = nil
 				t.Put("outbox", n.Notice.ID, n)
 			}
 		}
