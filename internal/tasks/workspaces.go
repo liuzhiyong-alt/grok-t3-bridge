@@ -28,6 +28,7 @@ func (e *Engine) prepare(ctx context.Context, c *t3.Client, j Job) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	var cfg Config
+	var prepared t3.WorkspacePreparation
 	w := j.Workspace
 	err := e.DB.Update(func(t *store.Tx) error {
 		cfg = config(t)
@@ -52,17 +53,22 @@ func (e *Engine) prepare(ctx context.Context, c *t3.Client, j Job) {
 		if w.Branch == "" {
 			w.Branch = "feat/" + strings.Join(strings.Fields(w.Name), "-")
 		}
-		w, err = c.PrepareWorkspace(ctx, cfg.CodeRoot, cfg.WorkRoot, w)
+		prepared, err = c.PrepareWorkspace(ctx, cfg.CodeRoot, cfg.WorkRoot, w)
 	}
 	failure := e.DB.Update(func(t *store.Tx) error {
 		j.Updated = time.Now().Unix()
+		// 准备回执保留已核实的本地结果，即使项目登记尚未完成。
+		if j.PrepareOnly {
+			j.Root, j.Checkouts = prepared.Root, prepared.Checkouts
+		}
 		if err != nil {
 			j.State, j.Error = "failed", err.Error()
 			if errors.Is(err, t3.ErrDenied) {
-				j.Error = t3.ErrDenied.Error() + "。重新授权后用原请求号重试，可复用已建工作树。"
+				j.Error += "。重新授权后用原请求号重试，可复用已建工作树。"
 			}
 			enqueue(t, j, "")
 		} else {
+			w = prepared.Workspace
 			t.Put("workspaces", w.Name, w)
 			j.Workspace, j.Project, j.Root = w, w.ProjectID, w.Root
 			j.State = "queued"

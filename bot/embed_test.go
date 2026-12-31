@@ -11,7 +11,10 @@ func TestPortableSkill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"t3_thread_send", "mode=auto", "*-project-map", "*-progect-map", "scratch=true", "workspace_prepare", "reasoningEffort", "t3_pending_request", "task_unwatch"} {
+	for _, key := range []string{
+		"t3_thread_send", "mode=auto", "*-project-map", "*-progect-map", "scratch=true", "workspace_prepare", "reasoningEffort",
+		"t3_pending_request", "task_unwatch", "只准备本地", "worktrees", "t3_project_read", "t3_thread_group", "notifyOnCompletion",
+	} {
 		if !strings.Contains(s, key) {
 			t.Error("缺少必要内容", key)
 		}

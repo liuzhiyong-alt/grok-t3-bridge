@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -37,11 +38,16 @@ func TestPrepareWorkspaceRemoteAndRetry(t *testing.T) {
 	c := newWorkspaceTestClient(t, mcp)
 	ctx := context.Background()
 	input := Workspace{Name: "订单导出", Branch: "feat/export", Repositories: []string{"tv-zone-backend", frontend}}
-	if _, err := c.PrepareWorkspace(ctx, codeRoot, workRoot, input); err == nil {
-		t.Fatal("T3 登记失败时应返回错误")
+	failed, err := c.PrepareWorkspace(ctx, codeRoot, workRoot, input)
+	if err == nil || !strings.Contains(err.Error(), "工作树已准备，T3 尚未确认登记") || failed.ProjectID != "" {
+		t.Fatalf("T3 登记失败时应明确区分本地准备与 T3 状态: %+v, %v", failed, err)
 	}
 	root := filepath.Join(workRoot, input.Name)
 	backendTree := filepath.Join(root, input.Repositories[0])
+	if len(failed.Checkouts) != 2 || failed.Checkouts[0].Head != trunk || failed.Checkouts[1].Head != local ||
+		failed.Checkouts[0].Dirty || failed.Checkouts[0].Reused || !sameProjectPath(failed.Checkouts[0].Path, backendTree) {
+		t.Fatalf("登记失败时丢失已准备的工作树状态: %+v", failed.Checkouts)
+	}
 	assertWorkspaceCheckout(t, backendTree, input.Branch, trunk)
 	assertWorkspaceCheckout(t, filepath.Join(root, frontend), input.Branch, local)
 	if _, err := os.Stat(filepath.Join(root, ".git")); !errors.Is(err, os.ErrNotExist) {
@@ -53,7 +59,7 @@ func TestPrepareWorkspaceRemoteAndRetry(t *testing.T) {
 	}
 
 	type result struct {
-		workspace Workspace
+		workspace WorkspacePreparation
 		err       error
 	}
 	results := make(chan result, 2)
@@ -69,7 +75,11 @@ func TestPrepareWorkspaceRemoteAndRetry(t *testing.T) {
 		if got.err != nil || got.workspace.ProjectID != "project-1" || !sameProjectPath(got.workspace.Root, root) {
 			t.Fatalf("工作区重试结果 %+v", got)
 		}
-		ws = got.workspace
+		if len(got.workspace.Checkouts) != 2 || !got.workspace.Checkouts[0].Reused || !got.workspace.Checkouts[0].Dirty ||
+			got.workspace.Checkouts[0].Branch != input.Branch || got.workspace.Checkouts[1].Dirty {
+			t.Fatalf("重试应回读工作树及在途改动: %+v", got.workspace.Checkouts)
+		}
+		ws = got.workspace.Workspace
 	}
 	if data, err := os.ReadFile(edit); err != nil || string(data) != "保留改动" {
 		t.Fatalf("重试丢失工作树改动: %q, %v", data, err)
@@ -130,8 +140,9 @@ func TestPrepareWorkspaceExplicitBaseAndPartialGit(t *testing.T) {
 	c := newWorkspaceTestClient(t, mcp)
 	ctx := context.Background()
 	w := Workspace{Name: "second-demand", Branch: "feature/explicit", Base: "refs/tags/baseline", Repositories: []string{"first", "second"}}
-	if _, err := c.PrepareWorkspace(ctx, codeRoot, workRoot, w); err == nil {
-		t.Fatal("缺少显式基线时应报告错误")
+	partial, err := c.PrepareWorkspace(ctx, codeRoot, workRoot, w)
+	if err == nil || len(partial.Checkouts) != 1 || partial.Checkouts[0].Head != baseFirst || partial.ProjectID != "" {
+		t.Fatalf("第二仓失败时应报告已核实的第一仓: %+v, %v", partial, err)
 	}
 	root := filepath.Join(workRoot, w.Name)
 	assertWorkspaceCheckout(t, filepath.Join(root, "first"), w.Branch, baseFirst)
@@ -145,7 +156,7 @@ func TestPrepareWorkspaceExplicitBaseAndPartialGit(t *testing.T) {
 	}
 	assertWorkspaceCheckout(t, filepath.Join(root, "second"), w.Branch, baseSecond)
 	got.ProjectID = "incorrect"
-	if _, err := c.PrepareWorkspace(ctx, codeRoot, workRoot, got); err == nil {
+	if _, err := c.PrepareWorkspace(ctx, codeRoot, workRoot, got.Workspace); err == nil {
 		t.Fatal("已绑定的 T3 项目 ID 不一致时应报错")
 	}
 }

@@ -20,6 +20,21 @@ type Workspace struct {
 	Base                          string
 }
 
+// WorkspaceCheckout 保存一次准备时回读的工作树状态，不包含改动文件名。
+type WorkspaceCheckout struct {
+	Path   string `json:"path"`
+	Branch string `json:"branch"`
+	Head   string `json:"head"`
+	Dirty  bool   `json:"dirty"`
+	Reused bool   `json:"reused"`
+}
+
+// WorkspacePreparation 返回已核实的工作树，部分失败时也保留成功项。
+type WorkspacePreparation struct {
+	Workspace
+	Checkouts []WorkspaceCheckout
+}
+
 // workspaceRepo 保存已解析的源仓库与目标路径，以及 Git 确认的复用状态。
 type workspaceRepo struct {
 	source, target, common string
@@ -31,80 +46,81 @@ var workspacePreparations = struct {
 	active map[string]chan struct{}
 }{active: make(map[string]chan struct{})}
 
-// PrepareWorkspace 准备各仓的同名分支与工作树，再登记需求父目录，失败后可按原参数重试。
-func (c *Client) PrepareWorkspace(ctx context.Context, codeRoot, workRoot string, w Workspace) (Workspace, error) {
+// PrepareWorkspace 准备并回读各仓工作树，再登记需求父目录，失败后可按原参数重试。
+func (c *Client) PrepareWorkspace(ctx context.Context, codeRoot, workRoot string, w Workspace) (WorkspacePreparation, error) {
 	if err := validateWorkspace(w); err != nil {
-		return Workspace{}, err
+		return WorkspacePreparation{}, err
 	}
 	if !filepath.IsAbs(codeRoot) || !filepath.IsAbs(workRoot) {
-		return Workspace{}, errors.New("请指定源仓库和工作区的绝对根路径")
+		return WorkspacePreparation{}, errors.New("请指定源仓库和工作区的绝对根路径")
 	}
 	codeRoot, err := filepath.EvalSymlinks(codeRoot)
 	if err != nil {
-		return Workspace{}, err
+		return WorkspacePreparation{}, err
 	}
 	if branch, err := workspaceGit(ctx, codeRoot, "check-ref-format", "--branch", w.Branch); err != nil || branch != w.Branch {
-		return Workspace{}, fmt.Errorf("无效的工作区分支 %q", w.Branch)
+		return WorkspacePreparation{}, fmt.Errorf("无效的工作区分支 %q", w.Branch)
 	}
 	if err := os.MkdirAll(workRoot, 0755); err != nil {
-		return Workspace{}, err
+		return WorkspacePreparation{}, err
 	}
 	workRoot, err = filepath.EvalSymlinks(workRoot)
 	if err != nil {
-		return Workspace{}, err
+		return WorkspacePreparation{}, err
 	}
 	root := filepath.Join(workRoot, w.Name)
 	if w.Root != "" && !sameProjectPath(w.Root, root) {
-		return Workspace{}, fmt.Errorf("需求根目录与已绑定路径不一致 %q", w.Root)
+		return WorkspacePreparation{}, fmt.Errorf("需求根目录与已绑定路径不一致 %q", w.Root)
 	}
 	w.Root = root
 
 	release, err := lockWorkspace(ctx, "workspace:"+root)
 	if err != nil {
-		return Workspace{}, err
+		return WorkspacePreparation{}, err
 	}
 	defer release()
 	if err := checkWorkspaceParents(root); err != nil {
-		return Workspace{}, err
+		return WorkspacePreparation{}, err
 	}
 	repos, err := inspectWorkspace(ctx, codeRoot, w)
 	if err != nil {
-		return Workspace{}, err
+		return WorkspacePreparation{}, err
 	}
 	project, err := c.FindProject(ctx, root)
 	if err != nil && !errors.Is(err, ErrProjectNotFound) {
-		return Workspace{}, err
+		return WorkspacePreparation{}, err
 	}
 	if w.ProjectID != "" && project.ID != w.ProjectID {
-		return Workspace{}, fmt.Errorf("需求目录 %q 的 T3 项目与已绑定项目 %q 不一致", root, w.ProjectID)
+		return WorkspacePreparation{}, fmt.Errorf("需求目录 %q 的 T3 项目与已绑定项目 %q 不一致", root, w.ProjectID)
 	}
 	if project.ID == "" {
 		// 首次登记仅接管空目录，或能由 Git 核实的上次准备结果。
 		if err := checkUnregisteredWorkspace(root, repos); err != nil {
-			return Workspace{}, err
+			return WorkspacePreparation{}, err
 		}
 	}
+	prepared := WorkspacePreparation{Workspace: w}
 	for _, repo := range repos {
-		if !repo.reuse {
-			if err := prepareWorkspaceWorktree(ctx, repo, w.Branch, w.Base); err != nil {
-				return Workspace{}, err
-			}
+		checkout, err := prepareWorkspaceWorktree(ctx, repo, w.Branch, w.Base)
+		if err != nil {
+			return prepared, err
 		}
+		prepared.Checkouts = append(prepared.Checkouts, checkout)
 	}
 	if project.ID == "" {
 		project, err = c.registerWorkspace(ctx, w, repos)
 		if err != nil {
-			return Workspace{}, err
+			return prepared, fmt.Errorf("工作树已准备，T3 尚未确认登记: %w", err)
 		}
 	}
 	// T3 自动发现会略过 linked worktree，补仓时显式追加，保留用户的其他目录。
 	if len(missingFolders(project, w, repos)) > 0 {
 		if err := c.syncWorkspaceFolders(ctx, project, w, repos); err != nil {
-			return Workspace{}, err
+			return prepared, fmt.Errorf("工作树已准备，T3 尚未确认全部子仓: %w", err)
 		}
 	}
-	w.ProjectID = project.ID
-	return w, nil
+	prepared.ProjectID = project.ID
+	return prepared, nil
 }
 
 // syncWorkspaceFolders 在 Git 操作完成后重新读取项目，MCP 的 trackedFolders 会整体替换手动目录。
