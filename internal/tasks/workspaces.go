@@ -30,6 +30,10 @@ func (e *Engine) prepare(ctx context.Context, c *t3.Client, j Job) {
 	var cfg Config
 	var prepared t3.WorkspacePreparation
 	w := j.Workspace
+	// 按项目 ID 续接时没有显式基线，旧版已入队的任务可能带有历史值。
+	if w.ProjectID != "" {
+		w.Base = ""
+	}
 	err := e.DB.Update(func(t *store.Tx) error {
 		cfg = config(t)
 		var saved t3.Workspace
@@ -42,9 +46,8 @@ func (e *Engine) prepare(ctx context.Context, c *t3.Client, j Job) {
 					saved.Repositories = append(saved.Repositories, repo)
 				}
 			}
-			if w.Base != "" {
-				saved.Base = w.Base
-			}
+			// 基线只用于本次新建的分支。省略时由 Git 重新选择基线。
+			saved.Base = w.Base
 			w = saved
 		}
 		return nil
