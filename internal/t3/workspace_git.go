@@ -91,18 +91,47 @@ func findWorkspaceWorktree(ctx context.Context, repo workspaceRepo, branch strin
 	return false, nil
 }
 
-// prepareWorkspaceWorktree 在改动 Git 前再次核对归属，避免两个需求同时检出同一分支。
-func prepareWorkspaceWorktree(ctx context.Context, repo workspaceRepo, branch, base string) error {
+// prepareWorkspaceWorktree 在同一仓库锁内核对归属、准备工作树并回读状态。
+func prepareWorkspaceWorktree(ctx context.Context, repo workspaceRepo, branch, base string) (WorkspaceCheckout, error) {
 	release, err := lockWorkspace(ctx, "git:"+repo.common)
 	if err != nil {
-		return err
+		return WorkspaceCheckout{}, err
 	}
 	defer release()
 	reuse, err := findWorkspaceWorktree(ctx, repo, branch)
-	if err != nil || reuse {
-		return err
+	if err != nil {
+		return WorkspaceCheckout{}, err
 	}
-	return addWorkspaceWorktree(ctx, repo, branch, base)
+	if !reuse {
+		if err := addWorkspaceWorktree(ctx, repo, branch, base); err != nil {
+			return WorkspaceCheckout{}, err
+		}
+	}
+	return readWorkspaceCheckout(ctx, repo.target, branch, reuse)
+}
+
+// readWorkspaceCheckout 使用 Git 的机器可读格式核对实际分支、提交和在途改动。
+func readWorkspaceCheckout(ctx context.Context, path, branch string, reused bool) (WorkspaceCheckout, error) {
+	// 一次读取取得分支和改动状态，且不刷新用户工作树的索引。
+	out, err := workspaceGit(ctx, path, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none")
+	if err != nil {
+		return WorkspaceCheckout{}, fmt.Errorf("读取工作树 %q 的状态: %w", path, err)
+	}
+	checkout := WorkspaceCheckout{Path: path, Reused: reused}
+	for line := range strings.SplitSeq(out, "\n") {
+		switch {
+		case strings.HasPrefix(line, "# branch.oid "):
+			checkout.Head = strings.TrimPrefix(line, "# branch.oid ")
+		case strings.HasPrefix(line, "# branch.head "):
+			checkout.Branch = strings.TrimPrefix(line, "# branch.head ")
+		case line != "" && !strings.HasPrefix(line, "# "):
+			checkout.Dirty = true
+		}
+	}
+	if checkout.Branch != branch || checkout.Head == "" || checkout.Head == "(initial)" {
+		return WorkspaceCheckout{}, fmt.Errorf("工作树 %q 的分支或提交与准备结果不一致", path)
+	}
+	return checkout, nil
 }
 
 // addWorkspaceWorktree 将现有需求分支挂到目标，或从核对后的基线新建同名分支。

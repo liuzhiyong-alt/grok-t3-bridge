@@ -28,7 +28,12 @@ func (e *Engine) prepare(ctx context.Context, c *t3.Client, j Job) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	var cfg Config
+	var prepared t3.WorkspacePreparation
 	w := j.Workspace
+	// 按项目 ID 续接时没有显式基线，旧版已入队的任务可能带有历史值。
+	if w.ProjectID != "" {
+		w.Base = ""
+	}
 	err := e.DB.Update(func(t *store.Tx) error {
 		cfg = config(t)
 		var saved t3.Workspace
@@ -41,9 +46,8 @@ func (e *Engine) prepare(ctx context.Context, c *t3.Client, j Job) {
 					saved.Repositories = append(saved.Repositories, repo)
 				}
 			}
-			if w.Base != "" {
-				saved.Base = w.Base
-			}
+			// 基线只用于本次新建的分支。省略时由 Git 重新选择基线。
+			saved.Base = w.Base
 			w = saved
 		}
 		return nil
@@ -52,17 +56,22 @@ func (e *Engine) prepare(ctx context.Context, c *t3.Client, j Job) {
 		if w.Branch == "" {
 			w.Branch = "feat/" + strings.Join(strings.Fields(w.Name), "-")
 		}
-		w, err = c.PrepareWorkspace(ctx, cfg.CodeRoot, cfg.WorkRoot, w)
+		prepared, err = c.PrepareWorkspace(ctx, cfg.CodeRoot, cfg.WorkRoot, w)
 	}
 	failure := e.DB.Update(func(t *store.Tx) error {
 		j.Updated = time.Now().Unix()
+		// 准备回执保留已核实的本地结果，即使项目登记尚未完成。
+		if j.PrepareOnly {
+			j.Root, j.Checkouts = prepared.Root, prepared.Checkouts
+		}
 		if err != nil {
 			j.State, j.Error = "failed", err.Error()
 			if errors.Is(err, t3.ErrDenied) {
-				j.Error = t3.ErrDenied.Error() + "。重新授权后用原请求号重试，可复用已建工作树。"
+				j.Error += "。重新授权后用原请求号重试，可复用已建工作树。"
 			}
 			enqueue(t, j, "")
 		} else {
+			w = prepared.Workspace
 			t.Put("workspaces", w.Name, w)
 			j.Workspace, j.Project, j.Root = w, w.ProjectID, w.Root
 			j.State = "queued"

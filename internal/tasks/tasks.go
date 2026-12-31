@@ -34,6 +34,7 @@ type Job struct {
 	FallbackModel                                                             t3.Model
 	Scratch                                                                   bool
 	Workspace                                                                 t3.Workspace
+	Checkouts                                                                 []t3.WorkspaceCheckout
 	RuntimeMode                                                               string
 	PrepareOnly                                                               bool
 	Root                                                                      string
@@ -86,6 +87,9 @@ type View struct {
 	Title        string   `json:"title,omitempty"`
 	Summary      string   `json:"summary,omitempty"`
 	Notification string   `json:"notification"`
+
+	WorkspaceRoot string                 `json:"workspace_root,omitempty"`
+	Checkouts     []t3.WorkspaceCheckout `json:"worktrees,omitempty"`
 }
 type Engine struct {
 	DB        *store.DB
@@ -221,6 +225,9 @@ func visible(t *store.Tx, j Job, c Config) View {
 		Workspace: j.Workspace.Name, Project: j.Project, Thread: j.Binding.ThreadID,
 		Environment: j.Binding.EnvironmentID, Run: j.Binding.RunID, Link: j.Binding.Link,
 		Error: j.Error, Title: j.Title, Ref: j.Ref, Revision: j.Revision, State: j.State, Notification: "off",
+	}
+	if j.PrepareOnly {
+		v.WorkspaceRoot, v.Checkouts = j.Root, j.Checkouts
 	}
 	if j.Route != "" && c.Route == j.Route && !c.QueryOnly {
 		v.Notification = "enabled"

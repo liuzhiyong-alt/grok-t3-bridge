@@ -14,7 +14,7 @@
 
 - “让 T3 分别调查两件事，做好告诉我。” 可直接用 T3 工具，也可通过 `task_submit` 异步提交。用 `task_list`、`task_get` 定位回执，用 `t3_thread_send` 的 `mode=auto` 继续原会话。用户直接在 T3 修改过要求时，只需转达增量。`task_followup` 保留严格的旧轮次检查。
 - “在订单导出需求中修改后台和前端两个仓。” 给 `task_submit` 传 `workspace`，例如 `{"name":"tut-123-order-export","repositories":["backend","frontend"],"branch":"feat/tut-123-order-export"}`。默认从 `~/develop/code-space` 取原仓，在 `~/develop/workspaces/tut-123-order-export` 下创建各仓工作树，将父目录注册为 T3 项目并从项目根启动会话。根目录可在应用中修改。
-- `workspace_prepare` 只准备需求。用 `workspace_list` 找到已登记的需求。已有项目也可直接通过 T3 原生工具查找、归档或删除。移除 T3 项目后，磁盘工作树另行清理。
+- “初始化工作区。” 先用 `workspace_list` 查 Bridge 记录，再用 `workspace_prepare` 准备各仓工作树并登记需求父目录。用 `task_get` 查准备结果，用 `t3_project_read` 核对 T3 登记。核对后停在派工前。“只准备本地”由执行端运行 `tutu-workspace` 的本地准备操作。已有项目也可通过 T3 原生工具查找、归档或删除。移除 T3 项目后，磁盘工作树另行清理。
 - 通知与原生结果独立。完整结果可通过 T3 原生会话读取工具获取。Webhook 受理后可在 Grok 确认送达。授权到期时重新连接，Bridge 继续核对原任务。
 
 ## 关注、答卡和回报
@@ -49,6 +49,8 @@ make dmg
 本机构建默认标记为 dev，不检查更新。构建目录为 dist，安装包名称为 Grok T3 Bridge.dmg。可通过 SIGN_IDENTITY 指定现有的签名身份。签名后仍需另行公证才能对外分发。升级前请停止派单并退出旧应用，再在同一位置替换。临时签名变化时钥匙串可能要求重新授权。
 
 发布时推送正式版本标签（如 `v0.2.0`），GitHub Actions 在 macOS 和 Windows 各自测试和打包，校验 MCP 握手后发布 DMG、ZIP、EXE 和 SHA256SUMS。可以在 Mac 设置 `BRIDGE_TEST_OLD_APP` 为旧版应用完整路径后执行 `go test -count=1 -v ./internal/update -run TestPublishedUpgrade`，仅替换临时副本。
+
+工作区和分组规则随应用内嵌的 Skill 分发。升级后，在 Bridge 的「连接与设置」重新复制 Skill 描述与正文到 Grok 的同一个私人 Skill，再核对 Grok Chief 的可读规则使用相同的工作区短约定。
 
 ## 数据与停用
 
