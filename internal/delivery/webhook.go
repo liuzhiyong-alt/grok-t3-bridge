@@ -17,6 +17,9 @@ import (
 
 type Route struct{ URL, Secret, ID string }
 type Notice struct {
+	UpdatedAt      string                     `json:"updated_at,omitempty"`
+	Source         string                     `json:"source,omitempty"`
+	Attention      []string                   `json:"attention,omitempty"`
 	Error          string                     `json:"error,omitempty"`
 	Thread         string                     `json:"thread_id,omitempty"`
 	Environment    string                     `json:"environment_id,omitempty"`
@@ -89,7 +92,8 @@ func (r Route) SendChecked(ctx context.Context, n Notice, canRetry func() bool) 
 		return "unknown", 0
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusRequestEntityTooLarge && !n.Fetch {
+	// 仅状态没有可补取的载荷，不能通过 413 把它升级成正文查询。
+	if resp.StatusCode == http.StatusRequestEntityTooLarge && !n.Fetch && n.HasContent() {
 		if canRetry != nil && !canRetry() {
 			return "withdrawn", 0
 		}
@@ -121,6 +125,11 @@ func classify(code int, retry string, now time.Time) (string, int64) {
 	default:
 		return "blocked", 0
 	}
+}
+
+// HasContent 判断完整载荷是否包含可用索引回查的字段，兼容没有来源的旧通知。
+func (n Notice) HasContent() bool {
+	return n.Summary != "" || n.Error != "" || len(n.QuestionBodies) > 0 || n.Thread != "" || n.Title != ""
 }
 
 // StatusOnly 仅保留协议和投递标识，用于用户选择仅状态及到期清理。

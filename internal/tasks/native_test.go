@@ -2,13 +2,109 @@ package tasks
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/store"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
 )
+
+// nativeTaskClient 使用独立的临时目录和回环 MCP 测试服务，保留客户端的地址核对。
+func nativeTaskClient(t *testing.T, serve http.HandlerFunc) *t3.Client {
+	t.Helper()
+	server := httptest.NewServer(serve)
+	t.Cleanup(server.Close)
+	origin, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(origin.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	t.Setenv("T3CODE_HOME", dir)
+	runtimeDir := filepath.Join(dir, "userdata")
+	if err := os.Mkdir(runtimeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(map[string]any{
+		"version": 1, "pid": os.Getpid(), "port": port, "origin": server.URL, "startedAt": time.Now().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runtimeDir, "server-runtime.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return t3.New(t3.Auth{Origin: server.URL, Token: "example"})
+}
+
+// TestNativeExecutionReceipt 验证原生回执原样返回，即使当前无轮次或本机登记失败。
+func TestNativeExecutionReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, args, receipt, issue, run string
+		closeDB                               bool
+	}{
+		{name: "空闲启动", tool: "t3_thread_launch", args: `{"title":"空闲"}`,
+			receipt: `{"structuredContent": {"threadId":"thread","runId":null,"status":null}}`},
+		{name: "含附件的启动缺轮次", tool: "t3_thread_launch", args: `{"title":"附件","attachments":[{"id":"upload"}]}`,
+			receipt: `{"structuredContent":{"threadId":"thread","runId":null,"status":null}}`, issue: "已提交，跟踪待确认"},
+		{name: "排队缺轮次", tool: "t3_thread_send", args: `{"threadId":"thread","message":"排队"}`,
+			receipt: `{"structuredContent":{"threadId":"thread","messageId":"msg","delivery":"queued","runId":null}}`, issue: "已排队，跟踪待确认"},
+		{name: "附件排队缺轮次", tool: "t3_thread_send_attachments", args: `{"threadId":"thread"}`,
+			receipt: `{"structuredContent":null,"content":[{"type":"text","text":"{\"threadId\":\"thread\",\"status\":\"queued\"}"}]}`,
+			issue:   "已排队，跟踪待确认"},
+		{name: "排队有轮次", tool: "t3_thread_send", args: `{"threadId":"thread","message":"排队"}`,
+			receipt: `{"structuredContent":{"threadId":"thread","messageId":"msg","delivery":"queued","runId":"next"}}`, run: "next"},
+		{name: "发送缺轮次", tool: "t3_thread_send", args: `{"threadId":"thread","message":"续接"}`,
+			receipt: `{"structuredContent":{"threadId":"thread","messageId":"msg","delivery":"started"},"_meta":{"value":9007199254740993}}`,
+			issue:   "已提交，跟踪待确认"},
+		{name: "已开始但登记失败", tool: "t3_thread_send", args: `{"threadId":"thread","message":"续接"}`,
+			receipt: `{"structuredContent":{"threadId":"thread","messageId":"msg","delivery":"started","runId":"next"}}`, issue: "通知登记失败", closeDB: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, _ := testEngine(t)
+			e.client = nativeTaskClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("MCP-Name"); got != tc.tool {
+					t.Errorf("发送了无关 T3 工具 %s", got)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%s}`, tc.receipt)
+			})
+			if tc.closeDB {
+				if err := e.DB.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			params := json.RawMessage(fmt.Sprintf(`{"name":%q,"arguments":%s}`, tc.tool, tc.args))
+			got, err := e.Native(t.Context(), "tools/call", params)
+			if err != nil || string(got) != tc.receipt {
+				t.Fatalf("原生回执改变：%s，错误 %v", got, err)
+			}
+			status, err := e.Status()
+			if tc.issue == "" && status.Issue != "" || !strings.Contains(status.Issue, tc.issue) {
+				t.Fatalf("登记诊断 = %q，期望 %q", status.Issue, tc.issue)
+			}
+			if tc.closeDB {
+				return
+			}
+			if err != nil || tc.run == "" && len(status.Jobs) != 0 ||
+				tc.run != "" && (len(status.Jobs) != 1 || status.Jobs[0].Binding.RunID != tc.run || status.Jobs[0].Source != "bridge") {
+				t.Fatalf("登记轮次错误：%+v，错误 %v", status.Jobs, err)
+			}
+		})
+	}
+}
 
 // TestNativeTracking 检查同轮补充、重试、手动重复跟踪、下一轮和乱序结束。
 func TestNativeTracking(t *testing.T) {

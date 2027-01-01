@@ -28,6 +28,9 @@ type Config struct {
 	Remote                                   bool
 }
 type Job struct {
+	Source     string `json:",omitempty"` // 登记渠道，不推断发言人。
+	HistoryGap bool   `json:",omitempty"`
+
 	SingleRun                                                                 bool
 	Questions                                                                 []string
 	WaitingSerial, InputRevision                                              uint64
@@ -71,6 +74,9 @@ type Input struct {
 	Profile string `json:"profile"`
 }
 type View struct {
+	UpdatedAt    string   `json:"updated_at,omitempty"`
+	Source       string   `json:"source"`
+	Attention    []string `json:"attention,omitempty"`
 	Following    bool     `json:"following"`
 	ResultRun    string   `json:"result_run_id,omitempty"`
 	Questions    []string `json:"question_ids,omitempty"`
@@ -106,7 +112,15 @@ type Engine struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 }
+
+// TaskHint 只给本机任务中心提供当前轮的提示和投递状态。
+type TaskHint struct {
+	Attention    []string
+	Notification string
+}
+
 type Status struct {
+	Hints     map[string]TaskHint
 	Following map[string]bool
 	Connected bool
 	Config    Config
@@ -209,7 +223,15 @@ func (e *Engine) Status() (Status, error) {
 		}
 		s.Jobs = store.All[Job](t, "operations")
 		s.Notices = store.All[delivery.Entry](t, "outbox")
+		// 复用已读的通知快照，避免桌面刷新时对每条历史记录再次查库。
+		states := make(map[string]string, len(s.Notices))
+		for _, entry := range s.Notices {
+			states[entry.Notice.ID] = entry.State
+		}
+		s.Hints = make(map[string]TaskHint, len(s.Jobs))
 		for i := range s.Jobs {
+			j := &s.Jobs[i]
+			s.Hints[j.Key] = TaskHint{Attention: j.attention(s.Config), Notification: states[noticeID(*j)]}
 			s.Jobs[i].Message = ""
 			s.Jobs[i].Digest = ""
 		}
@@ -221,6 +243,7 @@ func (e *Engine) Status() (Status, error) {
 // visible 按创建时与当前策略中更严格的权限裁剪。
 func visible(t *store.Tx, j Job, c Config) View {
 	v := View{
+		UpdatedAt: j.updatedAt(), Source: j.source(), Attention: j.attention(c),
 		Following: follows(t, j.Ref), ResultRun: j.ResultRun, Questions: j.Questions,
 		Workspace: j.Workspace.Name, Project: j.Project, Thread: j.Binding.ThreadID,
 		Environment: j.Binding.EnvironmentID, Run: j.Binding.RunID, Link: j.Binding.Link,
@@ -424,7 +447,7 @@ func register(t *store.Tx, c Config, method string, in Input, ready bool) (Job, 
 // newJob 为异步派单和原生跟踪共用通知偏好及短引用。
 func newJob(c Config, title string) Job {
 	now := time.Now().Unix()
-	j := Job{Key: rand.Text(), Ref: strings.ToUpper(rand.Text()[:8]), Title: strings.TrimSpace(title), Created: now, Updated: now, State: "queued", Revision: 1, Allowed: c.Summary}
+	j := Job{Source: "bridge", Key: rand.Text(), Ref: strings.ToUpper(rand.Text()[:8]), Title: strings.TrimSpace(title), Created: now, Updated: now, State: "queued", Revision: 1, Allowed: c.Summary}
 	if !c.QueryOnly {
 		j.Route = c.Route
 	}
