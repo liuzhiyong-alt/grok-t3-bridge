@@ -153,3 +153,21 @@ test("设置中的协作模板分别复制，说明完整通知会发送问题�
     assert.deepEqual(calls.at(-1), { Action: "copy", Value: value });
   }
 });
+
+// 任务行应同时显示跟踪与投递问题，缺少提示的旧记录仍会渲染。
+test("任务中心区分核对、历史缺口、正文缺失和通知异常", async () => {
+  const { elements } = await loadWindow({
+    Config: {}, Jobs: [
+      { Key: "a", Ref: "one", State: "review", Source: "manual", Binding: {} },
+      { Key: "b", Ref: "two", State: "completed", Source: "observed", Binding: {} },
+      { Key: "c", Ref: "old", State: "completed", Binding: {} },
+    ],
+    Hints: {
+      a: { Attention: ["needs_check"], Notification: "unknown" },
+      b: { Attention: ["history_gap", "no_result_text"], Notification: "blocked" },
+    },
+  });
+  assert.match(elements.main.innerHTML, /手动跟踪 · 跟踪需核对 · 投递未知/);
+  assert.match(elements.main.innerHTML, /关注续轮 · 历史不完整，请回查原会话 · 无最终文本，请核对产物 · 发送受阻/);
+  assert.match(elements.main.innerHTML, /old/);
+});

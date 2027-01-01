@@ -2,7 +2,6 @@ package tasks
 
 import (
 	"errors"
-
 	"time"
 
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/delivery"
@@ -16,6 +15,7 @@ func (e *Engine) Recheck(key string) error {
 		if !t.Get("operations", key, &j) {
 			return errors.New("未找到记录")
 		}
+		previous := j
 		switch j.State {
 		case "review", "uncertain":
 			if j.Binding.RunID != "" {
@@ -29,9 +29,24 @@ func (e *Engine) Recheck(key string) error {
 		default:
 			return errors.New("本轮无需重新核对")
 		}
+		// 只在回查确实能够开始时撤回提醒，防止仍需人工核对的轮次失去提示。
+		if previous.State == "review" {
+			id := noticeID(previous)
+			var entry delivery.Entry
+			// 尚未发出或明确需要重试的提醒，回查失败时可重建。
+			if t.Get("outbox", id, &entry) && isPending(entry) {
+				t.Delete("outbox", id)
+			} else if entry.State == "sending" {
+				// 已明确被拒收的提醒保留手动补发入口，等回查确认恢复后再撤回。
+				withdrawNotice(t, id)
+			}
+			// 旧版核对记录可能保留已经撤回的输入周期。
+			finishWaiting(t, &j)
+		}
 		j.Next = 0
 		j.Checks = 0
 		j.Error = ""
+		j.Updated = time.Now().Unix()
 		t.Put("operations", key, j)
 		return nil
 	})

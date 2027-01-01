@@ -22,7 +22,7 @@ func tools() []obj {
 			"request_id": s, "title": s, "message": s, "target": target, "project_id": s,
 			"workspace": workspace, "model": model, "runtime_mode": s,
 		}, "request_id", "title", "message"),
-		tool("task_list", "按新到旧列出跟踪任务，查索引用 compact=true，完整结果用 task_get。", obj{"compact": obj{"type": "boolean"}, "project_id": s, "thread_id": s, "offset": obj{"type": "integer", "minimum": 0}, "limit": i}),
+		tool("task_list", "按新到旧列出本机已知任务，非实时。compact=true 查索引，updated_at 是本机更新时间，source 是登记来源，attention 是核对提示。用 task_get 补读指定版本。", obj{"compact": obj{"type": "boolean"}, "project_id": s, "thread_id": s, "offset": obj{"type": "integer", "minimum": 0}, "limit": i}),
 		tool("task_get", "查询工作区准备结果或指定轮次、原会话和回报状态。工作区回执含准备时的工作树状态，summary 是 T3 最终回复原文。", obj{"task_ref": s, "revision": i}, "task_ref"),
 		tool("task_followup", "兼容旧版的严格轮次追问。日常继续用 t3_thread_send mode=auto。使用最新 revision 和新请求号，重试复用同一编号。", obj{"request_id": s, "task_ref": s, "message": s, "expected_revision": i}, "request_id", "task_ref", "message", "expected_revision"),
 		tool("task_track", "持续关注已有 T3 会话，从最新轮次开始。指定 run_id 只补查该轮。", obj{"thread_id": s, "run_id": s, "environment_id": s, "title": s}, "thread_id"),

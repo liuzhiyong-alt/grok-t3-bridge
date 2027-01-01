@@ -3,6 +3,7 @@ package t3
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -90,5 +91,43 @@ func TestRecoverInitialTurn(t *testing.T) {
 			count == 2 && !errors.Is(err, ErrTaken) {
 			t.Errorf("轮次数 %d，绑定 %+v，错误 %v", count, b, err)
 		}
+	}
+}
+
+// TestNextBindingHistoryWindow 检查完整窗口按序恢复，缺口只使用最新轮并明确标记。
+func TestNextBindingHistoryWindow(t *testing.T) {
+	runs := make([]object, 0, 50)
+	for i := 60; i >= 11; i-- {
+		runs = append(runs, object{"runId": fmt.Sprintf("run-%d", i), "ordinal": i})
+	}
+	c := turnsClient(t, func(name string, args object) object {
+		if name != "t3_thread_read" || args["runLimit"] != float64(50) || args["environmentId"] != "remote" {
+			t.Errorf("意外的补查请求 %s %v", name, args)
+		}
+		return object{
+			"thread":     object{"threadId": "thread", "projectId": "p", "latestRunId": "run-60", "branch": "current"},
+			"recentRuns": runs,
+		}
+	})
+	for _, tc := range []struct {
+		name, start, anchor, want string
+		gap                       bool
+	}{
+		{name: "窗口内按序恢复", start: "run-5", anchor: "run-11", want: "run-12"},
+		{name: "已有开始轮但结果轮缺失", start: "run-11", anchor: "restarted-unavailable", want: "run-60", gap: true},
+		{name: "窗口外只恢复最新轮", start: "run-5", anchor: "run-10", want: "run-60", gap: true},
+		{name: "回退使用原始轮次", start: "run-58", want: "run-59"},
+		{name: "无后续结果轮", start: "run-55", anchor: "run-60"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := Binding{ThreadID: "thread", ProjectID: "p", EnvironmentID: "remote", Branch: "old", RunID: tc.start}
+			next, err := c.NextBinding(t.Context(), b, tc.anchor)
+			if err != nil || next.RunID != tc.want || next.HistoryGap != tc.gap {
+				t.Fatalf("后续轮次 = %+v，错误 %v", next, err)
+			}
+			if tc.want != "" && (next.ThreadID != b.ThreadID || next.ProjectID != b.ProjectID || next.EnvironmentID != b.EnvironmentID) {
+				t.Fatalf("恢复目标改变：%+v", next)
+			}
+		})
 	}
 }

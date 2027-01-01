@@ -194,7 +194,7 @@ function render() {
     (data.update.new_version && !data.update.dismissed ? " · 有新版本" : " · 本机") + "</small>";
   let html = "";
   if (page === "setup") html = setup(s, c, connection);
-  if (page === "tasks") html = taskRows(jobs, c, expanded, connection, s.Following);
+  if (page === "tasks") html = taskRows(jobs, c, expanded, connection, s.Following, s.Hints);
   if (page === "delivery") html = deliveryRows(notices);
   if (page === "diagnose") html = diagnostics(s, c, connection);
   $("main").innerHTML = html;
@@ -231,16 +231,25 @@ function needsAttention(state) {
   return ["waiting", "review", "uncertain"].includes(state);
 }
 
+// 任务行和提示来自同一次桌面状态读取。原会话执行情况和通知送达分开显示。
+function taskInfo(j, hint) {
+  const source = { bridge: "Bridge 登记", observed: "关注续轮", manual: "手动跟踪" };
+  const attention = { history_gap: "历史不完整，请回查原会话", no_result_text: "无最终文本，请核对产物", needs_check: "跟踪需核对" };
+  const delivery = ["blocked", "unknown"].includes(hint.Notification) ? labels[hint.Notification] : "";
+  return [source[j.Source], ...(hint.Attention || []).map((key) => attention[key]), delivery].filter(Boolean).join(" · ");
+}
+
 // 每条任务显示本轮状态和实际模型，原会话入口无需展开详情。
-function taskRow(j, g, expanded, followed) {
+function taskRow(j, g, expanded, followed, hint = {}) {
   const b = j.Binding;
   const model = b.ModelSelection?.model ? b.ModelSelection : j.Model;
   const state = labels[j.State] || j.State;
-  const filter = [j.Title, j.Ref, state, g.name || g.fallback, g.root, g.branch, model?.model].join(" ").toLowerCase();
+  const info = taskInfo(j, hint);
+  const filter = [j.Title, j.Ref, state, info, g.name || g.fallback, g.root, g.branch, model?.model].join(" ").toLowerCase();
   return '<div class="row task-row" data-filter="' + esc(filter) + '">' +
     '<details id="' + esc(j.Key) + '" ' + (expanded.has(j.Key) ? "open" : "") + ">" +
     "<summary>" + esc(j.Title || j.Ref) + "　" + tag(j.State) + '<span class="task-meta">' +
-    esc([j.Ref + " · 第 " + j.Revision + " 轮", model?.model || "模型由 T3 选择", date(j.Updated)].join(" · ")) +
+    esc([j.Ref + " · 第 " + j.Revision + " 轮", model?.model || "模型由 T3 选择", date(j.Updated), info].filter(Boolean).join(" · ")) +
     "</span></summary><p>" + esc(j.Error || j.Summary || "完整内容请在 T3 查看") +
     "</p><code>" + esc(b.ThreadID) + "<br>" + esc(b.RunID) + "</code></details>" +
     '<div class="task-actions">' +
@@ -251,13 +260,13 @@ function taskRow(j, g, expanded, followed) {
 }
 
 // 任务中心默认打开，授权和断流提示保留已跟踪任务的入口。
-function taskRows(jobs, c, expanded, connection, following = {}) {
+function taskRows(jobs, c, expanded, connection, following = {}, hints = {}) {
   const dispatch = c.Pause ? "新派单已暂停" : connection.available ? "可接收新派单" : "连接后可派单";
   const cards = [...taskGroups(jobs)].map((g) =>
     '<section data-task-group><header class="task-group"><div><h2>' + esc(g.name || g.fallback) + "</h2>" +
     (g.root ? "<p>" + esc([g.root, g.branch].filter(Boolean).join(" · ")) + "</p>" : "") +
     '</div>' + (g.pending ? tag("待处理 " + g.pending) : "") + "</header>" +
-    g.jobs.map((j) => taskRow(j, g, expanded, following[j.Key])).join("") + "</section>",
+    g.jobs.map((j) => taskRow(j, g, expanded, following[j.Key], hints[j.Key])).join("") + "</section>",
   ).join("");
   return (
     "<h1>任务中心</h1>" +

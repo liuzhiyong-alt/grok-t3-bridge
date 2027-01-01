@@ -1,13 +1,20 @@
 package tasks
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/store"
 	"github.com/liuzhiyong-alt/grok-t3-bridge/internal/t3"
+)
+
+var (
+	errNativeQueued  = errors.New("T3 已排队，跟踪待确认")
+	errNativePending = errors.New("T3 已提交，跟踪待确认")
 )
 
 // Native 保留上游响应。只有产生执行轮次的操作才登记通知。
@@ -24,9 +31,15 @@ func (e *Engine) Native(ctx context.Context, method string, params json.RawMessa
 		return result, err
 	}
 	if err = e.observe(params, result); err != nil {
-		// 原生写入已成功，记录故障供诊断，避免调用方重发同一条消息。
+		// 原生回执仍可供调用方查看。仅在本机报告跟踪诊断，避免调用方重发。
+		issue := err.Error()
+		if err != errNativeQueued && err != errNativePending {
+			issue = "T3 已提交，通知登记失败：" + issue
+		}
 		e.mu.Lock()
-		e.issue = "T3 已执行，通知登记失败：" + err.Error()
+		if e.client == client {
+			e.issue = issue
+		}
 		e.mu.Unlock()
 	}
 	return result, nil
@@ -37,8 +50,9 @@ func (e *Engine) observe(params, result json.RawMessage) error {
 	var call struct {
 		Name      string
 		Arguments struct {
-			Title, EnvironmentID, ThreadID, ProjectID string
-			Scratch                                   bool
+			Title, EnvironmentID, ThreadID, ProjectID, Message string
+			Attachments                                        []json.RawMessage
+			Scratch                                            bool
 		}
 	}
 	if json.Unmarshal(params, &call) != nil {
@@ -73,16 +87,27 @@ func (e *Engine) observe(params, result json.RawMessage) error {
 		})
 	}
 	raw := response.StructuredContent
-	if len(raw) == 0 && len(response.Content) > 0 {
+	if (len(raw) == 0 || bytes.Equal(raw, []byte("null"))) && len(response.Content) > 0 {
 		raw = []byte(response.Content[0].Text)
 	}
-	var b t3.Binding
-	if err := json.Unmarshal(raw, &b); err != nil {
+	var receipt struct {
+		t3.Binding
+		Delivery, Status string
+	}
+	if err := json.Unmarshal(raw, &receipt); err != nil {
 		return err
 	}
-	// 空闲会话还没有可跟踪的执行。
+	b := receipt.Binding
 	if b.RunID == "" {
-		return nil
+		// 排队的消息 ID 只证明受理，不能用它或当前轮次代替新轮次。
+		if receipt.Delivery == "queued" || receipt.Status == "queued" {
+			return errNativeQueued
+		}
+		if call.Name == "t3_thread_launch" && b.ThreadID != "" && (receipt.Status == "" || receipt.Status == "idle") && receipt.Delivery == "" &&
+			strings.TrimSpace(call.Arguments.Message) == "" && len(call.Arguments.Attachments) == 0 {
+			return nil
+		}
+		return errNativePending
 	}
 	if b.ThreadID == "" {
 		b.ThreadID = call.Arguments.ThreadID
@@ -108,18 +133,19 @@ func (e *Engine) trackExisting(in Input) (View, error) {
 	if err != nil {
 		return View{}, err
 	}
-	return e.registerRun(b, in.Title, registration{watch: in.RunID == "", single: in.RunID != ""})
+	return e.registerRun(b, in.Title, registration{manual: true, watch: in.RunID == "", single: in.RunID != ""})
 }
 
 // track 在同一个事务内核对已有轮次，重试、运行中补充和手动跟踪共用记录。
 func (e *Engine) track(b t3.Binding, title string) (View, error) {
-	return e.registerRun(b, title, registration{watch: true})
+	return e.registerRun(b, title, registration{manual: true, watch: true})
 }
 
 // registration 区分主动关注、原生启动、单轮补查和事件驱动的续接。
 type registration struct {
-	scratch, launch, watch, single bool
-	afterKey                       string
+	scratch, launch, watch, single, manual bool
+	afterKey                               string
+	historyGap                             bool
 }
 
 // registerRun 合并原生回执和关注补查。自动发现的轮次必须仍接在原任务后面。
@@ -135,6 +161,7 @@ func (e *Engine) registerRun(b t3.Binding, title string, opt registration) (View
 	err = e.DB.Update(func(t *store.Tx) error {
 		c := config(t)
 		var previous Job
+		var pendingSingle bool
 		for _, item := range store.All[Job](t, "operations") {
 			if item.State == "steered" || item.Binding.ThreadID != b.ThreadID {
 				continue
@@ -143,6 +170,9 @@ func (e *Engine) registerRun(b t3.Binding, title string, opt registration) (View
 				continue
 			}
 			if item.Binding.RunID == b.RunID || item.ResultRun == b.RunID {
+				if item.SingleRun && opt.afterKey != "" {
+					advanceSingleRun(t, opt.afterKey, &item, opt.historyGap)
+				}
 				if opt.watch {
 					t.Put("following", item.Ref, follow{Ref: item.Ref})
 				}
@@ -151,13 +181,22 @@ func (e *Engine) registerRun(b t3.Binding, title string, opt registration) (View
 			}
 			if !item.SingleRun {
 				previous = item
+			} else if item.awaitingResult() {
+				pendingSingle = true
 			}
 		}
-		if opt.afterKey != "" && (previous.Key != opt.afterKey || !follows(t, previous.Ref)) {
+		if opt.afterKey != "" && !canAdvanceFollow(t, previous, opt.afterKey, b.RunID, opt.historyGap && pendingSingle) {
 			return nil
 		}
 		// 补查某个指定轮次不应挤掉正在跟进的最新执行。
 		j := newJob(c, title)
+		// 首次登记决定来源。对同一轮次的回执重试或手工补查复用已有记录。
+		switch {
+		case opt.afterKey != "":
+			j.Source, j.HistoryGap = "observed", opt.historyGap
+		case opt.manual:
+			j.Source = "manual"
+		}
 		j.SingleRun = opt.single && previous.Key != ""
 		scratch := opt.scratch
 		if previous.Ref != "" {
@@ -212,6 +251,8 @@ func mergeSteer(t *store.Tx, j *Job, b t3.Binding) {
 		j.Binding = b
 		j.State = original.State
 		j.Summary, j.ResultRun = original.Summary, original.ResultRun
+		j.HistoryGap = original.HistoryGap
+		j.Allowed = j.Allowed && original.Allowed
 		j.Next = 0
 		if original.State == "running" || original.State == "waiting" {
 			withdraw(t, original)

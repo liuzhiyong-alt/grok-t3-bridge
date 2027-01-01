@@ -130,7 +130,8 @@ func (e *Engine) record(key, kind string, event t3.Event) error {
 		// 会话结束后仍需收到后续轮次的事件。重连时只补查已关注的会话。
 		for _, f := range store.All[follow](t, "following") {
 			if j, ok := latest(t, f.Ref); ok && (kind == "active" || event.Truncated || event.Data.ThreadID == j.Binding.ThreadID) {
-				t.Put("following", f.Ref, follow{Ref: f.Ref})
+				f.Due = 0
+				t.Put("following", f.Ref, f)
 			}
 		}
 		var seenAt int64
@@ -341,6 +342,8 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 			return nil
 		}
 		j.Updated = now
+		// 核对期间关注循环可能已补记历史缺口。
+		j.HistoryGap = live.HistoryGap
 		j.Error = ""
 		switch {
 		case dispatch && (errors.Is(err, t3.ErrDenied) || errors.Is(err, t3.ErrNoDefaultModel) || errors.Is(err, t3.ErrInvalidRequest)):
@@ -356,10 +359,10 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 			// 已有轮次仅需恢复读取。长时间离线不应让用户必须手动重新核对。
 			offline := !dispatch && (errors.Is(err, t3.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded))
 			if errors.Is(err, t3.ErrTaken) || j.Checks >= 6 && dispatch || j.Checks >= 30 && !offline {
-				j.State = "review"
-				withdraw(t, j)
+				enterReview(t, &j)
 			}
 		case dispatch:
+			withdrawNotice(t, j.Key+"-review")
 			// auto 补充可能沿用正在执行的轮次，只让一个版本负责回报。
 			if j.Previous.ThreadID != "" && binding.RunID == j.Previous.RunID {
 				mergeSteer(t, &j, binding)
@@ -399,8 +402,25 @@ func (e *Engine) work(ctx context.Context, c backend, j Job) {
 	}
 }
 
+// enterReview 结束当前输入周期并为原轮次登记一次核对提醒。
+func enterReview(t *store.Tx, j *Job) {
+	// 先按当前输入周期撤回旧卡，避免核对时展示已经无法确认的问题。
+	finishWaiting(t, j)
+	j.State = "review"
+	enqueue(t, *j, "")
+}
+
+// finishWaiting 撤回原卡并清空输入周期，返回等待时按新确认的问题登记通知。
+func finishWaiting(t *store.Tx, j *Job) {
+	withdraw(t, *j)
+	j.Waiting, j.WaitingSerial = 0, 0
+	j.Questions = nil
+}
+
 // apply 在保存结果的同一事务生成通知。有明确请求标识时立即入队。
 func apply(t *store.Tx, j *Job, r t3.Result, now int64) {
+	// 成功回读才关闭曾被拒收的核对提醒，保留失败回查时的补发机会。
+	withdrawNotice(t, j.Key+"-review")
 	j.State = r.State
 	if r.State == "waiting" {
 		// 保留源轮次，承接轮次也可以发出对应的提问和解决事件。
@@ -427,15 +447,18 @@ func apply(t *store.Tx, j *Job, r t3.Result, now int64) {
 		}
 		return
 	}
-	withdraw(t, *j)
-	j.Waiting, j.WaitingSerial = 0, 0
-	j.Questions = nil
+	finishWaiting(t, j)
 	if r.State == "running" {
 		return
 	}
 	j.ResultRun = r.ResultRun
+	if j.SingleRun {
+		settleSingleRun(t, j)
+	}
 	refreshFollow(t, j.Ref)
-	if j.Allowed && config(t).Summary {
+	// 完成时只允许状态的轮次，即便稍后重新开启正文，也不能误报缺文。
+	j.Allowed = j.Allowed && config(t).Summary
+	if j.Allowed {
 		j.Summary = r.Text
 	}
 	enqueue(t, *j, "")
